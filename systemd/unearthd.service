@@ -1,9 +1,9 @@
 [Unit]
-Description=Unearth live filesystem index daemon
+Description=Compatibility alias for the fsx live filesystem index daemon
 After=local-fs.target
 
 [Service]
-ExecStart=%h/.local/bin/unearthd %h
+ExecStart=%h/.local/bin/fsxd %h
 Restart=on-failure
 RestartSec=2s
 
