@@ -3,31 +3,66 @@ use super::*;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Nullable metadata without reserving any valid integer as a sentinel.
+/// All absent slots are zeroed so equality remains semantic equality.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct IndexMetadata {
+    pub(crate) values: [i64; 7],
+    pub(crate) present: u8,
+}
+
+impl IndexMetadata {
+    pub(crate) fn new(values: [Option<i64>; 7]) -> Self {
+        let mut metadata = Self::default();
+        for (index, value) in values.into_iter().enumerate() {
+            if let Some(value) = value {
+                metadata.values[index] = value;
+                metadata.present |= 1 << index;
+            }
+        }
+        metadata
+    }
+
+    pub(crate) fn get(self, index: usize) -> Option<i64> {
+        (self.present & (1 << index) != 0).then_some(self.values[index])
+    }
+
+    pub(crate) fn mtime(self) -> Option<i64> {
+        self.get(0)
+    }
+    pub(crate) fn size(self) -> Option<i64> {
+        self.get(1)
+    }
+    pub(crate) fn allocated_size(self) -> Option<i64> {
+        self.get(2)
+    }
+    pub(crate) fn activity(self) -> Option<i64> {
+        self.get(3)
+    }
+    pub(crate) fn device(self) -> Option<i64> {
+        self.get(4)
+    }
+    pub(crate) fn inode(self) -> Option<i64> {
+        self.get(5)
+    }
+    pub(crate) fn link_count(self) -> Option<i64> {
+        self.get(6)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PendingIndexEntry {
     pub(crate) dir_id: i64,
     pub(crate) name_id: i64,
     pub(crate) kind: i64,
-    pub(crate) mtime: Option<i64>,
-    pub(crate) size: Option<i64>,
-    pub(crate) allocated_size: Option<i64>,
-    pub(crate) activity: Option<i64>,
-    pub(crate) device: Option<i64>,
-    pub(crate) inode: Option<i64>,
-    pub(crate) link_count: Option<i64>,
+    pub(crate) metadata: IndexMetadata,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ScannedIndexEntry {
     pub(crate) path: String,
     pub(crate) kind: i64,
-    pub(crate) mtime: Option<i64>,
-    pub(crate) size: Option<i64>,
-    pub(crate) allocated_size: Option<i64>,
-    pub(crate) activity: Option<i64>,
-    pub(crate) device: Option<i64>,
-    pub(crate) inode: Option<i64>,
-    pub(crate) link_count: Option<i64>,
+    pub(crate) metadata: IndexMetadata,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -36,13 +71,7 @@ pub(crate) struct ExistingIndexEntry<'a> {
     pub(crate) name_id: i64,
     pub(crate) path: Cow<'a, str>,
     pub(crate) kind: i64,
-    pub(crate) mtime: Option<i64>,
-    pub(crate) size: Option<i64>,
-    pub(crate) allocated_size: Option<i64>,
-    pub(crate) activity: Option<i64>,
-    pub(crate) device: Option<i64>,
-    pub(crate) inode: Option<i64>,
-    pub(crate) link_count: Option<i64>,
+    pub(crate) metadata: IndexMetadata,
 }
 
 #[derive(Clone, Debug)]
@@ -129,13 +158,7 @@ pub(crate) fn scan_index_root_cancellable(
             Some(Ok(ScannedIndexEntry {
                 path,
                 kind,
-                mtime: None,
-                size: None,
-                allocated_size: None,
-                activity: None,
-                device: None,
-                inode: None,
-                link_count: None,
+                metadata: IndexMetadata::new([None, None, None, None, None, None, None]),
             }))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -162,30 +185,37 @@ pub(crate) fn populate_scanned_index_metadata_cancellable(
             Cow::Borrowed(Path::new(&entry.path))
         };
         let metadata = fs::symlink_metadata(path).ok();
-        entry.mtime = metadata.as_ref().and_then(metadata_mtime_nanos);
-        entry.size = metadata.as_ref().and_then(metadata_size_i64);
-        entry.allocated_size = metadata
+        let allocated_size = metadata
             .as_ref()
             .and_then(|metadata| i64::try_from(::fsx::metadata::allocated_size(metadata)).ok());
-        entry.activity = metadata.as_ref().and_then(metadata_activity_nanos);
-        entry.link_count = metadata
+        let link_count = metadata
             .as_ref()
             .and_then(|metadata| i64::try_from(metadata.nlink()).ok());
-        if entry.kind != 1
+        let (device, inode) = if entry.kind != 1
             && metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.nlink() > 1)
         {
-            entry.device = metadata
-                .as_ref()
-                .and_then(|metadata| i64::try_from(metadata.dev()).ok());
-            entry.inode = metadata
-                .as_ref()
-                .and_then(|metadata| i64::try_from(metadata.ino()).ok());
+            (
+                metadata
+                    .as_ref()
+                    .and_then(|metadata| i64::try_from(metadata.dev()).ok()),
+                metadata
+                    .as_ref()
+                    .and_then(|metadata| i64::try_from(metadata.ino()).ok()),
+            )
         } else {
-            entry.device = None;
-            entry.inode = None;
-        }
+            (None, None)
+        };
+        entry.metadata = IndexMetadata::new([
+            metadata.as_ref().and_then(metadata_mtime_nanos),
+            metadata.as_ref().and_then(metadata_size_i64),
+            allocated_size,
+            metadata.as_ref().and_then(metadata_activity_nanos),
+            device,
+            inode,
+            link_count,
+        ]);
     };
     if threads == 1 {
         entries.iter_mut().for_each(populate);
@@ -359,13 +389,7 @@ pub(crate) fn insert_index_entries(
             params.push(entry.dir_id.into());
             params.push(entry.name_id.into());
             params.push(entry.kind.into());
-            params.push(entry.mtime.into());
-            params.push(entry.size.into());
-            params.push(entry.allocated_size.into());
-            params.push(entry.activity.into());
-            params.push(entry.device.into());
-            params.push(entry.inode.into());
-            params.push(entry.link_count.into());
+            params.extend((0..7).map(|index| entry.metadata.get(index).into()));
         }
         tx.prepare_cached(&sql)
             .map_err(|e| e.to_string())?
@@ -415,13 +439,15 @@ pub(crate) fn load_existing_index_entries(
                 name_id,
                 path: Cow::Owned(path),
                 kind,
-                mtime,
-                size,
-                allocated_size,
-                activity,
-                device,
-                inode,
-                link_count,
+                metadata: IndexMetadata::new([
+                    mtime,
+                    size,
+                    allocated_size,
+                    activity,
+                    device,
+                    inode,
+                    link_count,
+                ]),
             })
         })
         .map_err(|e| e.to_string())?;
@@ -439,7 +465,9 @@ pub(crate) fn compare_index_entry(
 }
 
 pub(crate) fn sort_and_dedup_scanned_index_entries(entries: &mut Vec<ScannedIndexEntry>) {
-    entries.par_sort_unstable_by(|a, b| compare_index_entry(&a.path, a.kind, &b.path, b.kind));
+    super::workers::sort_unstable_by(entries, |a, b| {
+        compare_index_entry(&a.path, a.kind, &b.path, b.kind)
+    });
     entries.dedup_by(|current, previous| {
         current.path == previous.path && current.kind == previous.kind
     });
@@ -470,14 +498,7 @@ pub(crate) fn diff_index_entries(
                 existing_idx += 1;
             }
             CmpOrdering::Equal => {
-                if scanned[scan_idx].mtime != existing[existing_idx].mtime
-                    || scanned[scan_idx].size != existing[existing_idx].size
-                    || scanned[scan_idx].allocated_size != existing[existing_idx].allocated_size
-                    || scanned[scan_idx].activity != existing[existing_idx].activity
-                    || scanned[scan_idx].device != existing[existing_idx].device
-                    || scanned[scan_idx].inode != existing[existing_idx].inode
-                    || scanned[scan_idx].link_count != existing[existing_idx].link_count
-                {
+                if scanned[scan_idx].metadata != existing[existing_idx].metadata {
                     updated.push((existing_idx, scan_idx));
                 }
                 scan_idx += 1;
@@ -530,13 +551,13 @@ pub(crate) fn update_index_entries_metadata(
         let old = &existing[existing_idx];
         let new = &scanned[scanned_idx];
         stmt.execute(params![
-            new.mtime,
-            new.size,
-            new.allocated_size,
-            new.activity,
-            new.device,
-            new.inode,
-            new.link_count,
+            new.metadata.mtime(),
+            new.metadata.size(),
+            new.metadata.allocated_size(),
+            new.metadata.activity(),
+            new.metadata.device(),
+            new.metadata.inode(),
+            new.metadata.link_count(),
             old.dir_id,
             old.name_id,
             old.kind,
@@ -554,13 +575,7 @@ pub(crate) fn apply_index_metadata_updates(
     for &(existing_idx, scanned_idx) in updates {
         let old = &mut existing[existing_idx];
         let new = &scanned[scanned_idx];
-        old.mtime = new.mtime;
-        old.size = new.size;
-        old.allocated_size = new.allocated_size;
-        old.activity = new.activity;
-        old.device = new.device;
-        old.inode = new.inode;
-        old.link_count = new.link_count;
+        old.metadata = new.metadata;
     }
 }
 
@@ -604,13 +619,7 @@ pub(crate) fn write_manifest_from_existing(
                 dir_id: entry.dir_id,
                 name_id: entry.name_id,
                 kind: entry.kind,
-                mtime: entry.mtime,
-                size: entry.size,
-                allocated_size: entry.allocated_size,
-                activity: entry.activity,
-                device: entry.device,
-                inode: entry.inode,
-                link_count: entry.link_count,
+                metadata: entry.metadata,
             },
             &entry.path,
         )?;
@@ -676,13 +685,7 @@ pub(crate) fn write_incremental_manifest(
                 dir_id: entry.dir_id,
                 name_id: entry.name_id,
                 kind: entry.kind,
-                mtime: entry.mtime,
-                size: entry.size,
-                allocated_size: entry.allocated_size,
-                activity: entry.activity,
-                device: entry.device,
-                inode: entry.inode,
-                link_count: entry.link_count,
+                metadata: entry.metadata,
             },
             &scanned_entry.path,
         )?;
@@ -830,7 +833,9 @@ pub(crate) fn rebuild_index_base_sidecars(
     let root_prefix = index_path_prefix(root_key);
     let root_prefix_end = format!("{}0", root_prefix.trim_end_matches('/'));
     let mut entries = load_existing_index_entries(conn, root_key, &root_prefix, &root_prefix_end)?;
-    entries.par_sort_unstable_by(|a, b| compare_index_entry(&a.path, a.kind, &b.path, b.kind));
+    super::workers::sort_unstable_by(&mut entries, |a, b| {
+        compare_index_entry(&a.path, a.kind, &b.path, b.kind)
+    });
     write_manifest_from_existing(root_key, fingerprint, &entries)?;
     Ok(())
 }
@@ -1338,8 +1343,9 @@ pub(crate) fn refresh_index_root_from_scan(
     } else {
         load_existing_index_entries(&tx, root_key, &root_prefix, &root_prefix_end)?
     };
-    existing_entries
-        .par_sort_unstable_by(|a, b| compare_index_entry(&a.path, a.kind, &b.path, b.kind));
+    super::workers::sort_unstable_by(&mut existing_entries, |a, b| {
+        compare_index_entry(&a.path, a.kind, &b.path, b.kind)
+    });
     let (removed_entry_indices, added_entry_indices, updated_entry_indices) =
         diff_index_entries(&scanned_entries, &existing_entries);
     let changed_count = removed_entry_indices.len() + added_entry_indices.len();
@@ -1392,13 +1398,7 @@ pub(crate) fn refresh_index_root_from_scan(
                 dir_id: parent_id,
                 name_id,
                 kind: scanned.kind,
-                mtime: scanned.mtime,
-                size: scanned.size,
-                allocated_size: scanned.allocated_size,
-                activity: scanned.activity,
-                device: scanned.device,
-                inode: scanned.inode,
-                link_count: scanned.link_count,
+                metadata: scanned.metadata,
             };
             pending_entries.push(pending);
             added_entries.insert(index, pending);
@@ -1557,13 +1557,7 @@ pub(crate) fn refresh_index_root_from_scan(
                 dir_id: parent_id,
                 name_id,
                 kind: scanned.kind,
-                mtime: scanned.mtime,
-                size: scanned.size,
-                allocated_size: scanned.allocated_size,
-                activity: scanned.activity,
-                device: scanned.device,
-                inode: scanned.inode,
-                link_count: scanned.link_count,
+                metadata: scanned.metadata,
             });
         }
         drop(select_dir);
@@ -1650,13 +1644,7 @@ pub(crate) fn refresh_index_root_from_scan(
             dir_id: parent_id,
             name_id,
             kind,
-            mtime: scanned.mtime,
-            size: scanned.size,
-            allocated_size: scanned.allocated_size,
-            activity: scanned.activity,
-            device: scanned.device,
-            inode: scanned.inode,
-            link_count: scanned.link_count,
+            metadata: scanned.metadata,
         });
         if kind == 1 {
             ensure_index_id(&mut insert_dir, &mut dir_ids, &mut next_dir_id, path_key)?;

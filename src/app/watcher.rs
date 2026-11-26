@@ -14,8 +14,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rayon::ThreadPoolBuilder;
-
 #[path = "watcher_policy.rs"]
 mod watcher_policy;
 use watcher_policy::periodic_reconcile_interval;
@@ -1114,18 +1112,6 @@ pub(crate) fn run(opts: &Options) -> Result<(), String> {
             ));
         }
     }
-    let worker_threads = if !opts.threads_explicit
-        && roots
-            .iter()
-            .all(|root| root_prefers_single_thread(&root.path))
-    {
-        1
-    } else {
-        opts.threads_override.max(1)
-    };
-    let _ = ThreadPoolBuilder::new()
-        .num_threads(worker_threads)
-        .build_global();
 
     #[cfg(unix)]
     {
@@ -1980,6 +1966,9 @@ fn invalidate_stale_reconcile_scans(
     batch: &[FsEvent],
     reconcile_scans: &mut HashMap<PathBuf, ReconcileScan>,
 ) {
+    if reconcile_scans.is_empty() {
+        return;
+    }
     let mut changed_ancestors = HashSet::new();
     for event in batch {
         for path in std::iter::once(&event.path).chain(event.old_path.as_ref()) {
@@ -2161,7 +2150,6 @@ fn upsert_path(
     event_kind: i64,
     caches: &mut DbCaches,
 ) -> Result<IndexedPathState, String> {
-    let path = normalize_index_dir(raw_path);
     let metadata = match fs::symlink_metadata(raw_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2170,6 +2158,27 @@ fn upsert_path(
         }
         Err(error) => return Err(error.to_string()),
     };
+    upsert_observed_path(
+        tx,
+        raw_path,
+        is_dir_hint,
+        actor,
+        event_kind,
+        caches,
+        &metadata,
+    )
+}
+
+fn upsert_observed_path(
+    tx: &Transaction<'_>,
+    raw_path: &Path,
+    is_dir_hint: bool,
+    actor: &Actor,
+    event_kind: i64,
+    caches: &mut DbCaches,
+    metadata: &fs::Metadata,
+) -> Result<IndexedPathState, String> {
+    let path = normalize_index_dir(raw_path);
     let is_dir = metadata.file_type().is_dir() || is_dir_hint && path.ends_with('/');
     let kind = if is_dir {
         1
@@ -2225,10 +2234,10 @@ fn upsert_path(
             dir_id,
             name_id,
             kind,
-            metadata_mtime_nanos(&metadata),
-            metadata_size_i64(&metadata),
-            i64::try_from(::fsx::metadata::allocated_size(&metadata)).ok(),
-            metadata_activity_nanos(&metadata),
+            metadata_mtime_nanos(metadata),
+            metadata_size_i64(metadata),
+            i64::try_from(::fsx::metadata::allocated_size(metadata)).ok(),
+            metadata_activity_nanos(metadata),
             device,
             inode,
             link_count,
@@ -2486,6 +2495,8 @@ fn reconcile_subtree(
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         if metadata.is_some() {
+            // This first probe preceded transaction acquisition: refresh it at
+            // publication rather than reusing a possibly stale observation.
             let _ = upsert_path(
                 &tx,
                 &path,
@@ -2516,31 +2527,37 @@ fn reconcile_subtree_from_entries(
     caches: &mut DbCaches,
 ) -> Result<(), String> {
     let root_key = normalize_index_dir(path);
+    let prefix = index_path_prefix(&root_key);
+    let end = format!("{}0", prefix.trim_end_matches('/'));
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     tx.prepare_cached(
         "DELETE FROM entries WHERE dir_id IN
-         (SELECT id FROM dirs WHERE path=?1 OR path LIKE ?2 ESCAPE '\\')",
+         (SELECT id FROM dirs WHERE path=?1 OR (path>=?2 AND path<?3))",
     )
     .map_err(|e| e.to_string())?
-    .execute(params![
-        root_key,
-        format!("{}/%", sql_like_escape(&root_key))
-    ])
+    .execute(params![root_key, prefix, end])
     .map_err(|e| e.to_string())?;
-    tx.prepare_cached("DELETE FROM dirs WHERE path LIKE ?1 ESCAPE '\\'")
+    tx.prepare_cached("DELETE FROM dirs WHERE path>=?1 AND path<?2 AND path<>?3")
         .map_err(|e| e.to_string())?
-        .execute([format!("{}/%", sql_like_escape(&root_key))])
+        .execute(params![prefix, end, root_key])
         .map_err(|e| e.to_string())?;
     caches.invalidate_dirs_below(&root_key);
     ensure_dir_cached(&tx, &root_key, caches)?;
     let actor = Actor::reconcile();
     for entry in entries {
         let path = fsx::decode_lossless_path(&entry.path);
-        let metadata = fs::symlink_metadata(&path).ok();
-        if metadata.is_some() {
-            let _ = upsert_path(&tx, &path, entry.kind == 1, &actor, EVENT_RECONCILE, caches)?;
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
+            upsert_observed_path(
+                &tx,
+                &path,
+                entry.kind == 1,
+                &actor,
+                EVENT_RECONCILE,
+                caches,
+                &metadata,
+            )?;
         }
     }
     tx.commit().map_err(|e| e.to_string())
@@ -2953,13 +2970,7 @@ impl InotifyWatcher {
                         } else {
                             0
                         },
-                        mtime: None,
-                        size: None,
-                        allocated_size: None,
-                        activity: None,
-                        device: None,
-                        inode: None,
-                        link_count: None,
+                        metadata: IndexMetadata::new([None, None, None, None, None, None, None]),
                     });
                     if limit.is_some_and(|limit| {
                         path_bytes.saturating_add(
@@ -2979,11 +2990,7 @@ impl InotifyWatcher {
     }
 
     fn remove_watches_below(&mut self, path: &Path) {
-        let doomed: Vec<i32> = self
-            .paths
-            .iter()
-            .filter_map(|(wd, watched)| watched.starts_with(path).then_some(*wd))
-            .collect();
+        let doomed: Vec<i32> = self.watches_below(path).map(|(_, wd)| *wd).collect();
         for wd in doomed {
             self.pending_self_moves.remove(&wd);
             self.recently_rebased.remove(&wd);
@@ -2996,11 +3003,20 @@ impl InotifyWatcher {
         }
     }
 
+    fn watches_below<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> impl Iterator<Item = (&'a Arc<Path>, &'a i32)> {
+        // Path's order is component-wise. Children form one contiguous run,
+        // including Unix names that are not Unicode.
+        self.path_to_wd
+            .range::<Path, _>((std::ops::Bound::Included(root), std::ops::Bound::Unbounded))
+            .take_while(move |(path, _)| path.starts_with(root))
+    }
+
     fn update_watches_after_move(&mut self, old: &Path, new: &Path) -> bool {
-        let upper = old.join("\u{10ffff}");
         let moved: Vec<(i32, Arc<Path>, Arc<Path>)> = self
-            .path_to_wd
-            .range(Arc::<Path>::from(old)..Arc::<Path>::from(upper))
+            .watches_below(old)
             .filter_map(|(path, wd)| {
                 path.strip_prefix(old)
                     .ok()
@@ -4337,6 +4353,24 @@ mod tests {
             assert!(!watcher.pending_self_moves.contains_key(&wd));
             assert!(watcher.recently_rebased.contains_key(&wd));
         }
+        let raw = new.join(OsStr::from_bytes(b"\xffraw"));
+        let sibling = new.with_file_name("unearth-watch-newer");
+        let raw_sibling = old.with_file_name(OsStr::from_bytes(b"unearth-watch-old\xff"));
+        for (wd, path) in [(3, &raw), (4, &sibling), (5, &raw_sibling)] {
+            let path: Arc<Path> = Arc::from(path.as_path());
+            watcher.paths.insert(wd, Arc::clone(&path));
+            watcher.path_to_wd.insert(path, wd);
+        }
+        assert!(watcher.update_watches_after_move(&new, &old));
+        assert_eq!(
+            watcher.paths[&3].as_ref(),
+            old.join(OsStr::from_bytes(b"\xffraw"))
+        );
+        watcher.remove_watches_below(&old);
+        assert_eq!(watcher.paths.len(), 2);
+        assert_eq!(watcher.path_to_wd.len(), 2);
+        assert_eq!(watcher.paths[&4].as_ref(), sibling);
+        assert_eq!(watcher.paths[&5].as_ref(), raw_sibling);
     }
 
     fn live_entry_test_db() -> Connection {
@@ -4379,6 +4413,66 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn subtree_reconciliation_preserves_case_and_prefix_siblings_and_refreshes_observations() {
+        let base = tempfile::tempdir().unwrap();
+        let tree = base.path().join("Case%_");
+        let mut conn = live_entry_test_db();
+        let mut caches = DbCaches::default();
+        let mut files = Vec::new();
+        for tree in [
+            &tree,
+            &base.path().join("case%_"),
+            &base.path().join("Case%_next"),
+        ] {
+            let sub = tree.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let file = sub.join("item");
+            fs::write(&file, b"x").unwrap();
+            let tx = conn.transaction().unwrap();
+            upsert_path(
+                &tx,
+                &file,
+                false,
+                &Actor::reconcile(),
+                EVENT_RECONCILE,
+                &mut caches,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            files.push(file);
+        }
+        let scanned =
+            scan_index_root_cancellable(&tree, &normalize_index_dir(&tree), 1, None).unwrap();
+        fs::write(&files[0], b"fresh size").unwrap();
+        reconcile_subtree_from_entries(&mut conn, &tree, scanned, &mut caches).unwrap();
+        for (path, size) in files.iter().zip([10_i64, 1, 1]) {
+            assert_eq!(conn.query_row(
+                "SELECT e.size FROM entries e JOIN dirs d ON d.id=e.dir_id JOIN strings s ON s.id=e.name_id WHERE d.path || '/' || s.value=?1",
+                [normalize_index_dir(path)], |r| r.get::<_, i64>(0)).unwrap(), size);
+        }
+        // No real root is scanned: '/'' here is exclusively the key of an
+        // in-memory database. Its own ID remains valid for subsequent upserts.
+        let root_id: i64 = conn
+            .query_row("SELECT id FROM dirs WHERE path='/'", [], |r| r.get(0))
+            .unwrap();
+        reconcile_subtree_from_entries(&mut conn, Path::new("/"), Vec::new(), &mut caches).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM dirs WHERE id=?1 AND path='/'",
+                [root_id],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
     }
 
     #[test]

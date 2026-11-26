@@ -1,14 +1,15 @@
 //! Reuse one bounded scan pool for traversal and metadata population.
+use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type CachedPool = Mutex<Option<(usize, Arc<ThreadPool>)>>;
+static CACHE: OnceLock<CachedPool> = OnceLock::new();
 
 pub(super) fn pool(threads: usize) -> Option<Arc<ThreadPool>> {
     if threads <= 1 {
         return None;
     }
-    static CACHE: OnceLock<CachedPool> = OnceLock::new();
     let mut cached = CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
     if let Some((size, pool)) = cached.as_ref() {
         if *size == threads {
@@ -24,6 +25,21 @@ pub(super) fn pool(threads: usize) -> Option<Arc<ThreadPool>> {
     );
     *cached = Some((threads, Arc::clone(&pool)));
     Some(pool)
+}
+
+pub(super) fn sort_unstable_by<T: Send, F>(entries: &mut [T], compare: F)
+where
+    F: Fn(&T, &T) -> std::cmp::Ordering + Send + Sync,
+{
+    let cached = CACHE
+        .get()
+        .and_then(|cache| cache.lock().ok())
+        .and_then(|cached| cached.as_ref().map(|(_, pool)| Arc::clone(pool)));
+    if let Some(pool) = cached {
+        pool.install(|| entries.par_sort_unstable_by(compare));
+    } else {
+        entries.sort_unstable_by(compare);
+    }
 }
 
 pub(super) fn parallelism(threads: usize) -> jwalk::Parallelism {

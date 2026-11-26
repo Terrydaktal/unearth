@@ -45,18 +45,38 @@ pub(crate) fn populate_indexed_dirsize_cache(
 
     let requests = fsx::hierarchy::PathRequests::new(needed_dirs.into_iter().map(PathBuf::from));
     let mut totals = vec![[0u64; 3]; requests.len()];
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT d.path,
+    let logical_stats_ready = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_meta WHERE key='dir_stats_version' AND value='2')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    let sql = if logical_stats_ready {
+        "SELECT d.path,
+             CASE WHEN stats.dir_id IS NULL OR stats.logical_overflow THEN
+                 (SELECT COALESCE(SUM(CASE WHEN e.kind=0 THEN e.size ELSE 0 END), 0)
+                  FROM entries e INDEXED BY idx_entries_dir WHERE e.dir_id=d.id)
+             ELSE stats.logical_size END,
+             CASE WHEN stats.dir_id IS NULL THEN
+                 (SELECT COUNT(*) FROM entries e INDEXED BY idx_entries_dir WHERE e.dir_id=d.id AND e.kind=0)
+             ELSE stats.logical_files END,
+             CASE WHEN stats.dir_id IS NULL THEN
+                 (SELECT COUNT(*) FROM entries e INDEXED BY idx_entries_dir WHERE e.dir_id=d.id AND e.kind=0 AND e.size IS NULL)
+             ELSE stats.missing_logical_sizes END
+             FROM dirs d LEFT JOIN dir_stats stats ON stats.dir_id=d.id
+             WHERE d.path=?1 OR (d.path>=?2 AND d.path<?3)"
+    } else {
+        "SELECT d.path,
                  COALESCE(SUM(CASE WHEN e.kind = 0 THEN e.size ELSE 0 END), 0),
              COALESCE(SUM(CASE WHEN e.kind = 0 THEN 1 ELSE 0 END), 0),
              COALESCE(SUM(CASE WHEN e.kind = 0 AND e.size IS NULL THEN 1 ELSE 0 END), 0)
              FROM dirs d
              LEFT JOIN entries e INDEXED BY idx_entries_dir ON e.dir_id = d.id
              WHERE d.path = ?1 OR (d.path >= ?2 AND d.path < ?3)
-             GROUP BY d.id",
-        )
-        .map_err(|e| e.to_string())?;
+             GROUP BY d.id"
+    };
+    let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
 
     for (_, path) in requests.roots() {
         let path = path.to_str().expect("index paths are encoded UTF-8");

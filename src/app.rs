@@ -70,7 +70,7 @@ const INDEX_REFRESH_LOCK_EMPTY_GRACE: Duration = Duration::from_secs(10);
 #[cfg(feature = "index")]
 const INDEX_SNAPSHOT_MAGIC: &[u8; 8] = b"UNRTHS01";
 #[cfg(feature = "index")]
-const INDEX_MANIFEST_MAGIC: &[u8; 8] = b"UNRMNF04";
+const INDEX_MANIFEST_MAGIC: &[u8; 8] = b"UNRMNF05";
 #[cfg(feature = "index")]
 const INDEX_DELTA_MAGIC: &[u8; 8] = b"UNRDLT01";
 #[cfg(feature = "index")]
@@ -86,7 +86,7 @@ const QUERY_MAX_FRAME: usize = 16 * 1024 * 1024;
 #[cfg(feature = "watcher")]
 const QUERY_MAX_REQUEST: usize = 64 * 1024 * 1024;
 #[cfg(feature = "index")]
-const INDEX_SCHEMA_VERSION: i32 = 4;
+const INDEX_SCHEMA_VERSION: i32 = 5;
 
 #[cfg(all(test, feature = "index"))]
 mod tests;

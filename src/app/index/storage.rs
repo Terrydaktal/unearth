@@ -983,6 +983,7 @@ pub(crate) fn decode_optional_i64(value: i64) -> Option<i64> {
     (value != i64::MIN).then_some(value)
 }
 
+#[cfg(test)]
 pub(crate) fn encode_optional_i64(value: Option<i64>) -> i64 {
     value.unwrap_or(i64::MIN)
 }
@@ -1018,7 +1019,8 @@ pub(crate) fn parse_index_manifest<'a>(
     fingerprint: &str,
 ) -> Result<Vec<ExistingIndexEntry<'a>>, String> {
     let bytes = mmap.as_ref();
-    if bytes.get(..8) != Some(INDEX_MANIFEST_MAGIC) {
+    let legacy = bytes.get(..8) == Some(b"UNRMNF04".as_slice());
+    if !legacy && bytes.get(..8) != Some(INDEX_MANIFEST_MAGIC) {
         return Err("unsupported index manifest version".to_string());
     }
     let mut cursor = 8;
@@ -1038,26 +1040,33 @@ pub(crate) fn parse_index_manifest<'a>(
             .get(cursor)
             .ok_or_else(|| "truncated index manifest kind".to_string())? as i64;
         cursor += 1;
-        let mtime = decode_optional_i64(read_i64_bytes(bytes, &mut cursor)?);
-        let size = decode_optional_i64(read_i64_bytes(bytes, &mut cursor)?);
-        let allocated_size = decode_optional_i64(read_i64_bytes(bytes, &mut cursor)?);
-        let activity = decode_optional_i64(read_i64_bytes(bytes, &mut cursor)?);
-        let device = decode_optional_i64(read_i64_bytes(bytes, &mut cursor)?);
-        let inode = decode_optional_i64(read_i64_bytes(bytes, &mut cursor)?);
-        let link_count = decode_optional_i64(read_i64_bytes(bytes, &mut cursor)?);
+        let presence = if legacy {
+            None
+        } else {
+            let value = *bytes
+                .get(cursor)
+                .ok_or("truncated index metadata presence")?;
+            cursor += 1;
+            if value & 0x80 != 0 {
+                return Err("invalid index metadata presence".to_string());
+            }
+            Some(value)
+        };
+        let mut values = [None; 7];
+        for (index, slot) in values.iter_mut().enumerate() {
+            let value = read_i64_bytes(bytes, &mut cursor)?;
+            *slot = presence.map_or_else(
+                || decode_optional_i64(value),
+                |bits| (bits & (1 << index) != 0).then_some(value),
+            );
+        }
         let path = read_string_bytes(bytes, &mut cursor)?;
         entries.push(ExistingIndexEntry {
             dir_id,
             name_id,
             path: Cow::Borrowed(path),
             kind,
-            mtime,
-            size,
-            allocated_size,
-            activity,
-            device,
-            inode,
-            link_count,
+            metadata: IndexMetadata::new(values),
         });
     }
     if cursor != bytes.len() {
@@ -1106,26 +1115,13 @@ pub(crate) fn write_index_manifest_record(
         .write_all(&[entry.kind as u8])
         .map_err(|e| e.to_string())?;
     writer
-        .write_all(&encode_optional_i64(entry.mtime).to_le_bytes())
+        .write_all(&[entry.metadata.present])
         .map_err(|e| e.to_string())?;
-    writer
-        .write_all(&encode_optional_i64(entry.size).to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_all(&encode_optional_i64(entry.allocated_size).to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_all(&encode_optional_i64(entry.activity).to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_all(&encode_optional_i64(entry.device).to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_all(&encode_optional_i64(entry.inode).to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_all(&encode_optional_i64(entry.link_count).to_le_bytes())
-        .map_err(|e| e.to_string())?;
+    for value in entry.metadata.values {
+        writer
+            .write_all(&value.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+    }
     write_len_prefixed(writer, path)
 }
 
@@ -1292,6 +1288,105 @@ pub(crate) fn write_stamp(path: &Path) {
 #[path = "stats_tests.rs"]
 mod stats_tests;
 
+pub(crate) fn migrate_logical_directory_stats(conn: &Connection) -> Result<(), String> {
+    let ready =
+        |conn: &Connection| -> bool {
+            conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_meta WHERE key='dir_stats_version' AND value='2')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='entries_stats_au'
+                           AND instr(sql, 'fsx-logical-stats-v1') > 0)",
+            [], |row| row.get(0),
+        ).unwrap_or(false)
+        };
+    if ready(conn) {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    if ready(&tx) {
+        return tx.commit().map_err(|e| e.to_string());
+    }
+    let columns = {
+        let mut statement = tx
+            .prepare("PRAGMA table_info(dir_stats)")
+            .map_err(|e| e.to_string())?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        columns
+    };
+    for column in [
+        "logical_size",
+        "logical_files",
+        "missing_logical_sizes",
+        "logical_overflow",
+    ] {
+        if !columns.iter().any(|existing| existing == column) {
+            tx.execute_batch(&format!(
+                "ALTER TABLE dir_stats ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.execute_batch(include_str!("stats_update.sql"))
+        .map_err(|e| e.to_string())?;
+    tx.execute("UPDATE dir_stats SET logical_size=0, logical_files=0, missing_logical_sizes=0, logical_overflow=0", [])
+        .map_err(|e| e.to_string())?;
+    {
+        let mut source = tx
+            .prepare("SELECT dir_id, size FROM entries WHERE kind=0 ORDER BY dir_id")
+            .map_err(|e| e.to_string())?;
+        let mut update = tx
+            .prepare(
+                "UPDATE dir_stats SET logical_size=?2, logical_files=?3,
+                   missing_logical_sizes=?4, logical_overflow=?5 WHERE dir_id=?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = source.query([]).map_err(|e| e.to_string())?;
+        let mut current = None;
+        let (mut bytes, mut files, mut missing, mut overflow) = (0i64, 0i64, 0i64, false);
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let dir: i64 = row.get(0).map_err(|e| e.to_string())?;
+            if current.is_some_and(|previous| previous != dir) {
+                update
+                    .execute(params![current, bytes, files, missing, overflow])
+                    .map_err(|e| e.to_string())?;
+                (bytes, files, missing, overflow) = (0, 0, 0, false);
+            }
+            current = Some(dir);
+            files = files.checked_add(1).ok_or("logical file count overflow")?;
+            match row.get::<_, Option<i64>>(1).map_err(|e| e.to_string())? {
+                Some(size) if !overflow => match bytes.checked_add(size) {
+                    Some(total) => bytes = total,
+                    None => {
+                        bytes = 0;
+                        overflow = true;
+                    }
+                },
+                None => {
+                    missing = missing
+                        .checked_add(1)
+                        .ok_or("missing logical size count overflow")?
+                }
+                _ => {}
+            }
+        }
+        if current.is_some() {
+            update
+                .execute(params![current, bytes, files, missing, overflow])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('dir_stats_version', '2')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 pub(crate) fn initialize_index_db() -> Result<Connection, String> {
     let path = index_db_path().ok_or_else(|| "Could not determine fsx cache dir".to_string())?;
     let custom_database = std::env::var_os("FSX_INDEX_DB").is_some();
@@ -1355,7 +1450,11 @@ pub(crate) fn initialize_index_db() -> Result<Connection, String> {
             files INTEGER NOT NULL DEFAULT 0,
             dirs INTEGER NOT NULL DEFAULT 0,
             missing_sizes INTEGER NOT NULL DEFAULT 0,
-            missing_hardlink_metadata INTEGER NOT NULL DEFAULT 0
+            missing_hardlink_metadata INTEGER NOT NULL DEFAULT 0,
+            logical_size INTEGER NOT NULL DEFAULT 0,
+            logical_files INTEGER NOT NULL DEFAULT 0,
+            missing_logical_sizes INTEGER NOT NULL DEFAULT 0,
+            logical_overflow INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS indexed_roots (
             root TEXT PRIMARY KEY,
@@ -1546,20 +1645,6 @@ pub(crate) fn initialize_index_db() -> Result<Connection, String> {
         ",
     )
     .map_err(|e| e.to_string())?;
-    let delta_triggers_ready: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger'
-             AND name='entries_stats_au' AND instr(sql, 'fsx-net-delta-v2') > 0)
-         AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger'
-             AND name='entries_stats_au_move_v2')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if !delta_triggers_ready {
-        conn.execute_batch(include_str!("stats_update.sql"))
-            .map_err(|e| e.to_string())?;
-    }
     let direct_stats_version = conn
         .query_row(
             "SELECT value FROM index_meta WHERE key = 'dir_stats_version'",
@@ -1567,7 +1652,7 @@ pub(crate) fn initialize_index_db() -> Result<Connection, String> {
             |row| row.get::<_, String>(0),
         )
         .unwrap_or_default();
-    if direct_stats_version != "1" {
+    if !matches!(direct_stats_version.as_str(), "1" | "2") {
         conn.execute_batch(
             "
             BEGIN IMMEDIATE;
@@ -1592,6 +1677,7 @@ pub(crate) fn initialize_index_db() -> Result<Connection, String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    migrate_logical_directory_stats(&conn)?;
     let mut stmt = conn
         .prepare("PRAGMA table_info(watch_state)")
         .map_err(|e| e.to_string())?;
@@ -1625,7 +1711,7 @@ pub(crate) fn initialize_index_db() -> Result<Connection, String> {
         DROP INDEX IF EXISTS idx_dirs_path;
         CREATE INDEX IF NOT EXISTS idx_entries_dir_kind_activity
             ON entries(dir_id, kind, activity DESC);
-        PRAGMA user_version = 4;
+        PRAGMA user_version = 5;
         ",
     )
     .map_err(|e| e.to_string())?;
