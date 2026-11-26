@@ -137,6 +137,9 @@ pub(crate) fn precompute_dirsize_cache(
         let path = fsx::path::full_path(&result_path(&dir, encoded));
         keys.entry(path).or_default().push(dir);
     }
+    if !keys.is_empty() {
+        super::filesystem::initialize_search_workers(opts, None);
+    }
     let computed = super::aggregate::live_directory_stats(keys.keys().cloned().collect());
     for (path, (bytes, files)) in computed {
         for key in keys.remove(&path).unwrap_or_default() {
@@ -215,6 +218,12 @@ pub(crate) fn sort_results(
     keyed.into_iter().map(|(_, item)| item).collect()
 }
 
+pub(crate) fn preliminary_path_sort_needed(opts: &Options) -> bool {
+    // Raw-cache publication precedes the final sort, and counts use their own
+    // ordering. Preserve those contracts; explicit result sorts own all others.
+    opts.sort_field.is_none() || opts.cache_output || opts.counts
+}
+
 pub(crate) fn absolute_paths_transform(
     mut items: Vec<SearchResult>,
     opts: &Options,
@@ -287,7 +296,7 @@ pub(crate) fn cache_transform(items: &Vec<SearchResult>, opts: &Options) {
     for item in items {
         cache_raw_record_path(&item.path, item.is_dir, item.path_encoded, &mut state);
     }
-    let _ = state.cache.flush();
+    let _ = state.cache.finish();
 }
 
 pub(crate) fn get_dirsize_stats(
@@ -483,58 +492,106 @@ pub(crate) fn default_color_spec() -> ColorSpec {
     fsx::colors::default_color_spec()
 }
 
+#[derive(Default)]
+struct RenderFacts {
+    target_is_dir: bool,
+    executable: bool,
+}
+
+impl RenderFacts {
+    fn collect(res: &SearchResult, style: bool, classify: bool, colors: &ColorSpec) -> Self {
+        Self::with_lookup(res, style, classify, colors, |follow| {
+            let path = result_path(&res.path, res.path_encoded);
+            if follow {
+                fs::metadata(path).ok()
+            } else {
+                fs::symlink_metadata(path).ok()
+            }
+        })
+    }
+
+    fn with_lookup(
+        res: &SearchResult,
+        style: bool,
+        classify: bool,
+        colors: &ColorSpec,
+        lookup: impl FnOnce(bool) -> Option<fs::Metadata>,
+    ) -> Self {
+        let has_exec = |metadata: &fs::Metadata| metadata.permissions().mode() & 0o111 != 0;
+        if res.is_dir {
+            return Self {
+                target_is_dir: true,
+                executable: false,
+            };
+        }
+        if res.is_symlink {
+            let link_color = colors.link_color();
+            if !style || link_color != "target" {
+                return Self::default();
+            }
+            let target = lookup(true);
+            return Self {
+                target_is_dir: target
+                    .as_ref()
+                    .or(res.metadata.as_ref())
+                    .is_some_and(fs::Metadata::is_dir),
+                executable: res
+                    .metadata
+                    .as_ref()
+                    .or(target.as_ref())
+                    .is_some_and(has_exec),
+            };
+        }
+        // Indexed results omit mode bits. Read them once, only if a consumer
+        // of this row needs them. Preserve the stored kind and the existing
+        // treatment of special files when an indexed row has no metadata.
+        let executable = if style || classify {
+            match res.metadata.as_ref() {
+                Some(metadata) => has_exec(metadata),
+                None => lookup(false).as_ref().is_some_and(has_exec),
+            }
+        } else {
+            false
+        };
+        Self {
+            target_is_dir: false,
+            executable,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "index"))]
 pub(crate) fn color_code_for_path<'a>(
     res: &SearchResult,
     colors: &'a ColorSpec,
 ) -> Option<&'a str> {
-    let target_is_dir = target_is_dir_for_render(res);
-    let executable = executable_for_render(res);
+    color_with_facts(res, colors, &RenderFacts::collect(res, true, false, colors))
+}
+
+fn color_with_facts<'a>(
+    res: &SearchResult,
+    colors: &'a ColorSpec,
+    facts: &RenderFacts,
+) -> Option<&'a str> {
     fsx::colors::color_code_for_path(
         &res.path,
         res.is_dir,
         res.is_symlink,
-        target_is_dir,
-        executable,
+        facts.target_is_dir,
+        facts.executable,
         colors,
     )
 }
 
-fn target_is_dir_for_render(res: &SearchResult) -> bool {
-    if res.is_dir {
-        return true;
-    }
-    if res.is_symlink {
-        if let Ok(metadata) = fs::metadata(result_path(&res.path, res.path_encoded)) {
-            return metadata.is_dir();
-        }
-    }
-    res.metadata
-        .as_ref()
-        .is_some_and(|metadata| metadata.is_dir())
-}
-
-fn executable_for_render(res: &SearchResult) -> bool {
-    if res.is_dir {
-        return false;
-    }
-    if let Some(metadata) = res.metadata.as_ref() {
-        return metadata.permissions().mode() & 0o111 != 0;
-    }
-
-    // Indexed results intentionally omit mode bits. Recover them only for the
-    // entries that are actually rendered, keeping indexed search metadata-light
-    // while preserving ls/tree executable classification.
-    let metadata = if res.is_symlink {
-        fs::metadata(result_path(&res.path, res.path_encoded))
-    } else {
-        fs::symlink_metadata(result_path(&res.path, res.path_encoded))
-    };
-    metadata
-        .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
+#[cfg(all(test, feature = "index"))]
 pub(crate) fn decorator_for_res(res: &SearchResult) -> Option<char> {
+    decorator_with_facts(
+        res,
+        &RenderFacts::collect(res, false, true, &default_color_spec()),
+    )
+}
+
+fn decorator_with_facts(res: &SearchResult, facts: &RenderFacts) -> Option<char> {
     if res.is_symlink {
         return Some('@');
     }
@@ -553,13 +610,63 @@ pub(crate) fn decorator_for_res(res: &SearchResult) -> Option<char> {
         if ft.is_socket() {
             return Some('=');
         }
-        if m.permissions().mode() & 0o111 != 0 {
-            return Some('*');
-        }
-    } else if executable_for_render(res) {
-        return Some('*');
     }
-    None
+    facts.executable.then_some('*')
+}
+
+#[cfg(test)]
+mod render_fact_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn indexed_decoration_and_color_share_one_lookup_and_follow_only_target_links() {
+        let fixture = tempfile::tempdir().unwrap();
+        let script = fixture.path().join("script");
+        fs::write(&script, b"").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut row = SearchResult {
+            path: "script".into(),
+            path_encoded: false,
+            is_dir: false,
+            is_symlink: false,
+            metadata: None,
+            indexed_activity_nanos: None,
+            indexed_size: None,
+        };
+        let colors = parse_ls_colors_value("ex=32:fi=34:ln=36");
+        let mut calls = 0;
+        let facts = RenderFacts::with_lookup(&row, true, true, &colors, |follow| {
+            assert!(!follow);
+            calls += 1;
+            Some(fs::symlink_metadata(&script).unwrap())
+        });
+        assert_eq!(decorator_with_facts(&row, &facts), Some('*'));
+        assert_eq!(color_with_facts(&row, &colors, &facts), Some("32"));
+        assert_eq!(calls, 1);
+        RenderFacts::with_lookup(&row, false, false, &colors, |_| {
+            panic!("plain output must not ask for metadata")
+        });
+
+        row.is_symlink = true;
+        let facts = RenderFacts::with_lookup(&row, true, true, &colors, |_| {
+            panic!("fixed link color must not follow the link")
+        });
+        assert_eq!(decorator_with_facts(&row, &facts), Some('@'));
+        assert_eq!(color_with_facts(&row, &colors, &facts), Some("36"));
+        let target_colors = parse_ls_colors_value("ln=target:di=35:fi=34");
+        let facts = RenderFacts::with_lookup(&row, true, true, &target_colors, |follow| {
+            assert!(follow);
+            Some(fs::metadata(fixture.path()).unwrap())
+        });
+        assert_eq!(decorator_with_facts(&row, &facts), Some('@'));
+        assert_eq!(color_with_facts(&row, &target_colors, &facts), Some("35"));
+        let dangling = RenderFacts::with_lookup(&row, true, true, &target_colors, |_| None);
+        assert_eq!(
+            color_with_facts(&row, &target_colors, &dangling),
+            Some("34")
+        );
+    }
 }
 
 pub(crate) const MATCH_HIGHLIGHT_CODE: &str = "1;91";
@@ -693,9 +800,15 @@ pub(crate) struct RenderContext<'a> {
 }
 
 pub(crate) fn render_styled_path(res: &SearchResult, context: &mut RenderContext<'_>) -> String {
+    let facts = RenderFacts::collect(
+        res,
+        context.use_style,
+        context.add_decorator,
+        context.colors,
+    );
     let mut display_path = escape_terminal_text(&res.path);
     if context.add_decorator {
-        if let Some(d) = decorator_for_res(res) {
+        if let Some(d) = decorator_with_facts(res, &facts) {
             if !display_path.ends_with(d) {
                 display_path.to_mut().push(d);
             }
@@ -734,7 +847,7 @@ pub(crate) fn render_styled_path(res: &SearchResult, context: &mut RenderContext
         }
         return format!("{}{}", plain_prefix, plain_leaf);
     }
-    let leaf_code = color_code_for_path(res, context.colors);
+    let leaf_code = color_with_facts(res, context.colors, &facts);
     let leaf_colored = if let Some(spec) = context.highlight {
         colorize_segment_with_highlights(&leaf, leaf_code, &spec.leaf_rules)
     } else if let Some(leaf_code) = leaf_code {
@@ -776,9 +889,14 @@ fn hyperlink_path(
     encoded: bool,
     render_cache: &mut RenderCache,
 ) -> String {
-    render_cache
-        .hyperlinks
-        .split_path_link(&result_path(path, encoded), prefix, leaf)
+    let mut output = String::with_capacity(prefix.len() + leaf.len() + path.len() + 96);
+    render_cache.hyperlinks.append_split_path_link(
+        &mut output,
+        &result_path(path, encoded),
+        prefix,
+        leaf,
+    );
+    output
 }
 
 pub(crate) fn final_transform(

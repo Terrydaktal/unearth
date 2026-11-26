@@ -8,6 +8,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn live_directory_stats(paths: Vec<PathBuf>) -> Vec<(PathBuf, (u64, u64))> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
     let requests = Arc::new(PathRequests::new(paths));
     let totals = Arc::new(
         (0..requests.len())

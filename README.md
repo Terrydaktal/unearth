@@ -27,6 +27,7 @@ Build `fsxd` with the `watcher` feature when installing the live index service.
 - `src/app/filesystem.rs`: recursive walking, mount detection, NTFS sizing, and thread policy.
 - `src/app/presentation.rs`: sizes, sorting, colors, hyperlinks, highlighting, and output transforms.
 - `src/app/search.rs`: live filesystem search orchestration.
+- `src/app/streaming.rs`: first-result publication and bounded-latency batched output.
 - `src/app/index/storage.rs`: SQLite, pooled-path storage, manifests, and sidecars.
 - `src/app/index/refresh.rs`: scans, fingerprints, diffs, refreshes, and purge operations.
 - `src/app/index/query.rs`: indexed/recent queries and result streaming.
@@ -51,6 +52,21 @@ length-prefixed record containing the original path bytes rather than the escape
 All path-bearing command-line operands, maintenance roots, watcher roots, and `--watch-metrics`
 outputs retain their `OsString` form through argument parsing. UTF-8 conversion is limited to
 flags, regex terms, SQL text, and human-readable diagnostics.
+
+## Streaming output
+
+Unsorted single-pattern live searches, including `f`'s full-path, coloured,
+classified and hyperlinked output, publish the first match immediately. Later
+matches are batched on a 50 ms cadence in both the walker and output consumer;
+pending output is flushed even if the walker finds no further matches. An idle
+consumer with no pending output blocks normally, without a timer thread or
+periodic polling. Daemon queries flush before waiting for another complete
+response frame, while keeping already-buffered bursts batched.
+
+These intervals bound application buffering, not time spent inside a blocking
+filesystem call, SQLite step, or slow terminal write. Global sorting, reversal,
+aggregate counts and aligned long output retain their existing collection and
+ordering behavior; `ff`'s date-sorted display is unchanged.
 
 ## Indexed fast-start snapshots
 
@@ -407,8 +423,8 @@ Options:
       Print the last complete cached snapshot for this exact command
       immediately, then refresh that snapshot in the background.
       Timed-out scans do not replace an existing snapshot. Background
-      refreshes use a long timeout by default unless --timeout is passed
-      explicitly.
+      snapshot refreshes retain a 24-hour safety timeout unless --timeout is
+      passed explicitly; foreground searches have no deadline by default.
   --live, --no-index
       Force a live filesystem traversal. This never reads, opens, creates, or
       refreshes the SQLite index, including for --full/-F searches. It cannot
@@ -463,8 +479,13 @@ Options:
       canonicalized; missing roots are normalized lexically, so stale rows can
       be removed after a drive is disconnected.
   --timeout N
-      Per-invocation timeout for each unearth call. Default: 6s
+      Optional live filesystem search deadline. Default: no timeout.
       Examples: --timeout 10, --timeout 10s, --timeout 2m
+      An explicit --timeout 0 expires immediately; it does not mean unlimited.
+      Ctrl+C terminates a foreground search without waiting for a deadline.
+      Daemon startup/handshake communication remains bounded independently;
+      accepted queries have no default result-read timeout. A supplied positive
+      duration is also used for daemon result reads, not as a global SQL deadline.
   --bypass, -b
       Force treating the search_dir as a pattern, even if it exists as
       a directory.

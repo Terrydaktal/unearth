@@ -1,6 +1,8 @@
 use super::model::{ContainsAllSpec, MountInfo, Options, SearchDirMode, SearchResult, TypeFlag};
 use super::patterns::parse_search_dir;
+use super::presentation::can_stream_rendered;
 use super::scan_status::LiveScanStatus;
+use super::streaming::STREAM_FLUSH_INTERVAL;
 use super::{NTFS_FS_TYPES, ROOT_SIZE_SKIP_TREES};
 use crossbeam_channel::Sender;
 use jwalk::WalkDir;
@@ -14,6 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(crate) struct PathInfo {
     pub(crate) path: PathBuf,
@@ -43,6 +46,88 @@ pub(crate) fn is_simple_ignored_name(path: &Path, is_dir: bool, rules: &SimpleIg
 }
 
 type VisitedDirs = Option<Arc<Vec<PathBuf>>>;
+
+/// Preserve large throughput batches without holding sparse matches until the
+/// directory is exhausted. A root shares its first-publication marker with all
+/// descendants; the first match is prompt, not a singleton for every directory.
+struct MatchBatch<'a, T> {
+    sender: &'a Sender<Vec<T>>,
+    items: Vec<T>,
+    capacity: usize,
+    first_match: Option<&'a AtomicBool>,
+    responsive: bool,
+    last_published: Option<Instant>,
+    pending_since: Option<Instant>,
+}
+
+impl<'a, T> MatchBatch<'a, T> {
+    fn new(
+        sender: &'a Sender<Vec<T>>,
+        capacity: usize,
+        first_match: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            sender,
+            items: Vec::new(),
+            capacity,
+            first_match,
+            responsive: first_match.is_some(),
+            last_published: first_match.map(|_| Instant::now()),
+            pending_since: None,
+        }
+    }
+
+    fn push(&mut self, item: T) -> bool {
+        self.items.push(item);
+        // Only the first match in each directory needs to consult this shared
+        // marker. Nonmatching entries never perform additional atomic accesses.
+        let publish_first = self
+            .first_match
+            .take()
+            .is_some_and(|first| !first.swap(true, Ordering::Relaxed));
+        if publish_first || self.items.len() >= self.capacity {
+            return self.flush();
+        }
+        if self.responsive && self.pending_since.is_none() {
+            // An isolated match after an idle period should leave before the
+            // next read_dir call, which can itself block on a slow filesystem.
+            // Anchor the cadence at the previous publication, not this match.
+            self.pending_since = self.last_published;
+            return self.flush_due_at(Instant::now());
+        }
+        true
+    }
+
+    fn flush_due(&mut self) -> bool {
+        // Avoid reading the clock at all while a search has no pending matches,
+        // including capacity-only batches used for sorted/aggregate output.
+        if self.pending_since.is_none() {
+            return true;
+        }
+        self.flush_due_at(Instant::now())
+    }
+
+    fn flush_due_at(&mut self, now: Instant) -> bool {
+        if self
+            .pending_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= STREAM_FLUSH_INTERVAL)
+        {
+            return self.flush();
+        }
+        true
+    }
+
+    fn flush(&mut self) -> bool {
+        self.pending_since = None;
+        if self.items.is_empty() {
+            return true;
+        }
+        if self.responsive {
+            self.last_published = Some(Instant::now());
+        }
+        self.sender.send(std::mem::take(&mut self.items)).is_ok()
+    }
+}
 
 fn enter_directory(path: &Path, follow_links: bool, visited: &VisitedDirs) -> (bool, VisitedDirs) {
     if !follow_links {
@@ -79,6 +164,7 @@ pub(crate) fn walk_fast(
     scan_status: &LiveScanStatus,
 ) {
     let visited = None;
+    let first_match = AtomicBool::new(false);
     walk_fast_inner(
         dir,
         re,
@@ -95,6 +181,7 @@ pub(crate) fn walk_fast(
         scan_status,
         None,
         visited,
+        &first_match,
     );
 }
 
@@ -115,6 +202,7 @@ fn walk_fast_inner(
     scan_status: &LiveScanStatus,
     inherited_ignore: Option<Arc<SimpleIgnoreRules>>,
     visited: VisitedDirs,
+    first_match: &AtomicBool,
 ) {
     if timeout_flag.load(Ordering::Relaxed) {
         return;
@@ -133,8 +221,18 @@ fn walk_fast_inner(
         None
     };
     let mut subdirs = Vec::new();
-    let mut local_buf = Vec::new();
-    for entry_res in read_dir {
+    let mut local_buf = MatchBatch::new(tx, 512, Some(first_match));
+    for (entry_index, entry_res) in read_dir.enumerate() {
+        // Check before filters and their early continues as sparse matches can
+        // otherwise remain hidden while subsequent entries do not match.
+        if !local_buf.flush_due() {
+            return;
+        }
+        // A single directory may contain millions of entries. Do not defer
+        // cancellation until all of it has been collected for recursion.
+        if entry_index % 64 == 0 && timeout_flag.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(entry) = entry_res else {
             scan_status.record_error();
             continue;
@@ -184,11 +282,10 @@ fn walk_fast_inner(
             };
             if is_match {
                 let path_ref = path.get_or_insert_with(|| entry.path());
-                local_buf.push(PathInfo {
+                if !local_buf.push(PathInfo {
                     path: path_ref.clone(),
                     is_dir,
-                });
-                if local_buf.len() >= 512 && tx.send(std::mem::take(&mut local_buf)).is_err() {
+                }) {
                     return;
                 }
             }
@@ -207,7 +304,10 @@ fn walk_fast_inner(
             subdirs.push(path.unwrap_or_else(|| entry.path()));
         }
     }
-    if !local_buf.is_empty() && tx.send(local_buf).is_err() {
+    if !local_buf.flush() {
+        return;
+    }
+    if timeout_flag.load(Ordering::Relaxed) {
         return;
     }
     if serial_subtree {
@@ -228,6 +328,7 @@ fn walk_fast_inner(
                 scan_status,
                 ignore_rules.clone(),
                 visited.clone(),
+                first_match,
             );
         }
     } else {
@@ -251,6 +352,7 @@ fn walk_fast_inner(
                     scan_status,
                     ignore_rules.clone(),
                     visited.clone(),
+                    first_match,
                 );
             });
     }
@@ -272,6 +374,7 @@ pub(crate) fn walk_rayon_worker(
     scan_status: &LiveScanStatus,
 ) {
     let visited = None;
+    let first_match = AtomicBool::new(false);
     walk_rayon_worker_inner(
         dir,
         re,
@@ -287,6 +390,7 @@ pub(crate) fn walk_rayon_worker(
         scan_status,
         None,
         visited,
+        can_stream_rendered(opts).then_some(&first_match),
     );
 }
 
@@ -306,6 +410,7 @@ fn walk_rayon_worker_inner(
     scan_status: &LiveScanStatus,
     inherited_ignore: Option<Arc<SimpleIgnoreRules>>,
     visited: VisitedDirs,
+    first_match: Option<&AtomicBool>,
 ) {
     if timeout_flag.load(Ordering::Relaxed) {
         return;
@@ -324,8 +429,14 @@ fn walk_rayon_worker_inner(
         None
     };
     let mut subdirs = Vec::new();
-    let mut local_buf = Vec::new();
-    for entry_res in read_dir {
+    let mut local_buf = MatchBatch::new(tx, 256, first_match);
+    for (entry_index, entry_res) in read_dir.enumerate() {
+        if !local_buf.flush_due() {
+            return;
+        }
+        if entry_index % 64 == 0 && timeout_flag.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(entry) = entry_res else {
             scan_status.record_error();
             continue;
@@ -400,7 +511,7 @@ fn walk_rayon_worker_inner(
                 if is_dir && !p_str.ends_with('/') {
                     p_str.push('/');
                 }
-                local_buf.push(SearchResult {
+                if !local_buf.push(SearchResult {
                     path: p_str,
                     path_encoded: opts.lossless_paths,
                     is_dir,
@@ -418,9 +529,7 @@ fn walk_rayon_worker_inner(
                     },
                     indexed_activity_nanos: None,
                     indexed_size: None,
-                });
-
-                if local_buf.len() >= 256 && tx.send(std::mem::take(&mut local_buf)).is_err() {
+                }) {
                     return;
                 }
                 if is_dir && prune_matched_dir_subtrees {
@@ -446,7 +555,10 @@ fn walk_rayon_worker_inner(
             subdirs.push(path.unwrap_or_else(|| entry.path()));
         }
     }
-    if !local_buf.is_empty() && tx.send(local_buf).is_err() {
+    if !local_buf.flush() {
+        return;
+    }
+    if timeout_flag.load(Ordering::Relaxed) {
         return;
     }
     if serial_subtree {
@@ -466,6 +578,7 @@ fn walk_rayon_worker_inner(
                 scan_status,
                 ignore_rules.clone(),
                 visited.clone(),
+                first_match,
             );
         }
     } else {
@@ -488,6 +601,7 @@ fn walk_rayon_worker_inner(
                     scan_status,
                     ignore_rules.clone(),
                     visited.clone(),
+                    first_match,
                 );
             });
     }
@@ -768,5 +882,200 @@ pub(crate) fn effective_threads_override(
         1
     } else {
         opts.threads_override
+    }
+}
+
+pub(crate) fn initialize_search_workers(opts: &Options, content_spec: Option<&ContainsAllSpec>) {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(effective_threads_override(opts, content_spec))
+        .build_global();
+}
+
+#[cfg(test)]
+mod match_batch_tests {
+    use super::{MatchBatch, STREAM_FLUSH_INTERVAL};
+    use crossbeam_channel::{unbounded, TryRecvError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn first_match_is_immediate_but_descendants_keep_throughput_batches() {
+        let (sender, receiver) = unbounded();
+        let first_match = AtomicBool::new(false);
+        let mut root = MatchBatch::new(&sender, 3, Some(&first_match));
+        assert!(root.push("first"));
+        assert_eq!(receiver.try_recv().unwrap(), ["first"]);
+        assert!(first_match.load(Ordering::Relaxed));
+        assert!(root.pending_since.is_none());
+
+        let mut child = MatchBatch::new(&sender, 3, Some(&first_match));
+        child.last_published = Some(Instant::now() + Duration::from_secs(60));
+        assert!(child.push("second"));
+        assert!(child.push("third"));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+        assert!(child.push("fourth"));
+        assert_eq!(receiver.try_recv().unwrap(), ["second", "third", "fourth"]);
+        assert!(child.pending_since.is_none());
+    }
+
+    #[test]
+    fn sparse_pending_batch_expires_even_without_another_match() {
+        let (sender, receiver) = unbounded();
+        let first_match = AtomicBool::new(true);
+        let mut batch = MatchBatch::new(&sender, 256, Some(&first_match));
+        batch.last_published = Some(Instant::now() + Duration::from_secs(60));
+        assert!(batch.push("sparse"));
+        let started = batch.pending_since.unwrap();
+        assert!(batch.flush_due_at(started + STREAM_FLUSH_INTERVAL - Duration::from_nanos(1)));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+        assert!(batch.flush_due_at(started + STREAM_FLUSH_INTERVAL));
+        assert_eq!(receiver.try_recv().unwrap(), ["sparse"]);
+        assert!(batch.pending_since.is_none());
+        assert!(batch.flush_due_at(started + STREAM_FLUSH_INTERVAL * 2));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+
+        batch.last_published = Some(Instant::now() + Duration::from_secs(60));
+        assert!(batch.push("next"));
+        assert!(batch.pending_since.is_some());
+        assert!(batch.flush());
+        assert_eq!(receiver.try_recv().unwrap(), ["next"]);
+    }
+
+    #[test]
+    fn isolated_match_after_idle_is_published_before_the_next_directory_read() {
+        let (sender, receiver) = unbounded();
+        let first_match = AtomicBool::new(true);
+        let mut batch = MatchBatch::new(&sender, 256, Some(&first_match));
+        batch.last_published = Some(Instant::now() - STREAM_FLUSH_INTERVAL);
+        assert!(batch.push("isolated"));
+        assert_eq!(receiver.try_recv().unwrap(), ["isolated"]);
+        assert!(batch.pending_since.is_none());
+        batch.last_published = Some(Instant::now() + Duration::from_secs(60));
+        assert!(batch.push("dense-next"));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn sorted_and_aggregate_batches_have_no_latency_clock_or_first_singleton() {
+        let (sender, receiver) = unbounded();
+        let mut batch = MatchBatch::new(&sender, 2, None);
+        assert!(batch.push("one"));
+        assert!(batch.pending_since.is_none());
+        assert!(batch.last_published.is_none());
+        assert!(batch.flush_due_at(Instant::now() + STREAM_FLUSH_INTERVAL * 4));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+        assert!(batch.push("two"));
+        assert_eq!(receiver.try_recv().unwrap(), ["one", "two"]);
+        assert!(batch.flush());
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn closed_consumer_stops_initial_and_delayed_publication() {
+        let (sender, receiver) = unbounded::<Vec<&str>>();
+        drop(receiver);
+        let first_match = AtomicBool::new(false);
+        let mut first = MatchBatch::new(&sender, 256, Some(&first_match));
+        assert!(!first.push("first"));
+
+        let mut pending = MatchBatch::new(&sender, 256, Some(&first_match));
+        pending.last_published = Some(Instant::now() + Duration::from_secs(60));
+        assert!(pending.push("later"));
+        let started = pending.pending_since.unwrap();
+        assert!(!pending.flush_due_at(started + STREAM_FLUSH_INTERVAL));
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::{walk_fast, walk_rayon_worker};
+    use crate::app::{cli::parse_args_from, scan_status::LiveScanStatus};
+    use crossbeam_channel::{bounded, Receiver, RecvTimeoutError};
+    use regex::Regex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    fn cancel_after_first_batch<T>(
+        receiver: Receiver<Vec<T>>,
+        stop: Arc<AtomicBool>,
+        worker: JoinHandle<()>,
+    ) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while receiver.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "walker never produced its first batch"
+            );
+            std::thread::yield_now();
+        }
+        // Capacity one holds the producer at a known publication boundary;
+        // cancellation cannot race ahead of its initial directory-entry check.
+        stop.store(true, Ordering::Relaxed);
+        let mut rows = 0;
+        loop {
+            match receiver.recv_timeout(Duration::from_secs(2)) {
+                Ok(batch) => rows += batch.len(),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("cancelled walker did not disconnect"),
+            }
+        }
+        worker.join().unwrap();
+        rows
+    }
+
+    #[test]
+    fn both_walkers_cancel_within_a_large_directory_not_after_reading_it_all() {
+        let fixture = tempfile::tempdir().unwrap();
+        for index in 0..4096 {
+            std::fs::File::create(fixture.path().join(format!("entry-{index}"))).unwrap();
+        }
+
+        let root = fixture.path().to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let (sender, receiver) = bounded(1);
+        let worker = std::thread::spawn(move || {
+            walk_fast(
+                root,
+                &Regex::new(".*").unwrap(),
+                true,
+                &sender,
+                false,
+                false,
+                false,
+                false,
+                None,
+                false,
+                true,
+                &stop_worker,
+                &LiveScanStatus::default(),
+            );
+        });
+        assert!(cancel_after_first_batch(receiver, stop, worker) <= 1024);
+
+        let root = fixture.path().to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let (sender, receiver) = bounded(1);
+        let worker = std::thread::spawn(move || {
+            let options = parse_args_from(["--live".into(), "*".into()]).unwrap();
+            walk_rayon_worker(
+                root,
+                &Regex::new(".*").unwrap(),
+                true,
+                &sender,
+                &options,
+                None,
+                false,
+                false,
+                false,
+                true,
+                &stop_worker,
+                &LiveScanStatus::default(),
+            );
+        });
+        assert!(cancel_after_first_batch(receiver, stop, worker) <= 512);
     }
 }

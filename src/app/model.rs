@@ -52,7 +52,7 @@ pub(crate) struct MountInfo {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Options {
-    pub(crate) timeout_dur: Duration,
+    pub(crate) timeout_dur: Option<Duration>,
     pub(crate) timeout_explicit: bool,
     pub(crate) force_pattern_mode: bool,
     pub(crate) long_format: bool,

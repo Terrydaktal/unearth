@@ -179,6 +179,22 @@ pub(crate) fn parse_search_dir(
         if let Some(p) = canonical_path(raw) {
             return SearchDirMode::Path(p);
         }
+        // Keep /name and /name/ as the documented global-pattern shorthands.
+        // A nested literal path cannot match any directory basename, however;
+        // treating a missing/unreadable one as a global selector would scan the
+        // entire filesystem before reporting an incomplete empty result.
+        if !regex_mode
+            && !is_wrapped_quote(raw)
+            && !raw.contains('*')
+            && (raw.starts_with('/') || raw.starts_with("./") || raw.starts_with("~/"))
+            && Path::new(raw)
+                .components()
+                .filter(|component| matches!(component, std::path::Component::Normal(_)))
+                .count()
+                > 1
+        {
+            return SearchDirMode::Path(expand_home_path(raw));
+        }
     }
     let mut normalized = raw.to_string();
     if normalized != "/" {
@@ -335,4 +351,74 @@ pub(crate) fn contains_all_spec_from_opts(
         PathBuf::from(".")
     };
     Ok(Some(ContainsAllSpec { terms, root }))
+}
+
+#[cfg(test)]
+mod search_directory_tests {
+    use super::{parse_search_dir, to_regex_fragment};
+    use crate::app::model::SearchDirMode;
+
+    fn pattern(raw: &str, regex: bool, bypass: bool) -> String {
+        match parse_search_dir(raw, regex, bypass) {
+            SearchDirMode::Pattern(pattern) => pattern,
+            SearchDirMode::Path(path) => panic!("expected global selector, got literal {path}"),
+        }
+    }
+
+    #[test]
+    fn missing_nested_literals_do_not_become_global_basename_patterns() {
+        let fixture = tempfile::tempdir().unwrap();
+        let missing = fixture.path().join("missing").join("nested");
+        let raw = missing.to_str().unwrap();
+        assert!(
+            matches!(parse_search_dir(raw, false, false), SearchDirMode::Path(path) if path == raw)
+        );
+        assert!(
+            matches!(parse_search_dir("./missing/nested", false, false), SearchDirMode::Path(path) if path == "./missing/nested")
+        );
+        assert!(matches!(
+            parse_search_dir("~/missing/nested", false, false),
+            SearchDirMode::Path(_)
+        ));
+        assert!(
+            matches!(parse_search_dir(fixture.path().to_str().unwrap(), false, false), SearchDirMode::Path(path) if path == fixture.path().to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn missing_path_fix_preserves_global_shorthands_regex_and_bypass() {
+        let token = format!("fsx_missing_selector_{}", std::process::id());
+        assert_eq!(
+            pattern(&format!("/{token}"), false, false),
+            format!("^{token}")
+        );
+        assert_eq!(
+            pattern(&format!("/{token}/"), false, false),
+            format!("^{token}$")
+        );
+        assert_eq!(
+            pattern(&format!("./{token}"), false, false),
+            format!("^{token}")
+        );
+        assert_eq!(
+            pattern(&format!("./{token}/"), false, false),
+            format!("^{token}$")
+        );
+        let nested = format!("/tmp/{token}/missing");
+        assert_eq!(pattern(&nested, true, false), nested);
+        assert_eq!(
+            pattern(&nested, false, true),
+            format!("^{}", to_regex_fragment(nested.trim_start_matches('/')))
+        );
+        let wrapped = format!("\"{nested}\"");
+        assert_eq!(
+            pattern(&wrapped, false, false),
+            format!("^{}$", to_regex_fragment(nested.trim_start_matches('/')))
+        );
+        let wildcard = format!("/tmp/{token}/miss*");
+        assert_eq!(
+            pattern(&wildcard, false, false),
+            format!("^{}", to_regex_fragment(wildcard.trim_start_matches('/')))
+        );
+    }
 }

@@ -1,8 +1,7 @@
-use super::filesystem::effective_threads_override;
 #[cfg(feature = "index")]
 use super::index::{
-    clean_watcher_covers_search, print_watch_status, print_watch_status_json, purge_index_root,
-    purge_index_root_path, rebuild_index_snapshot, rebuild_index_snapshot_path, refresh_index_root,
+    print_watch_status, print_watch_status_json, purge_index_root, purge_index_root_path,
+    rebuild_index_snapshot, rebuild_index_snapshot_path, refresh_index_root,
     refresh_index_root_path, run_indexed, run_recent_indexed, snapshot_cache_path,
     snapshot_lock_path, spawn_snapshot_refresh, stream_snapshot_cache, write_snapshot_cache,
 };
@@ -13,7 +12,6 @@ use super::search::{run_contains_all, run_full, run_standard};
 #[cfg(feature = "watcher")]
 use super::watcher;
 use super::{SNAPSHOT_REFRESH_TIMEOUT, VERSION};
-use rayon::ThreadPoolBuilder;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -112,6 +110,9 @@ Arguments:
    Notes:
   - Use quotes around patterns containing $ or * to prevent shell expansion.
   - Regex mode is only enabled with --regex/-r.
+  - Searches have no time limit by default. Ctrl+C cancels a foreground search.
+    --timeout N opts into a deadline in seconds (also Ns or Nm). An explicit
+    --timeout 0 expires immediately; it does not mean unlimited.
   - --highlight-match (alias: --match-red) shows matched text in red inside
     output paths.
   - --hyperlink emits split file:// hyperlinks. The parent-directory link
@@ -120,8 +121,8 @@ Arguments:
     This mode outputs summary rows instead of full match paths.
   - --snapshot-cache prints the last complete snapshot for this exact command
     immediately, then refreshes that snapshot in the background. Timed-out
-    scans do not replace an existing snapshot. Background refreshes use a long
-    timeout by default unless --timeout is passed explicitly.
+    scans do not replace an existing snapshot. Background snapshot refreshes
+    retain a 24-hour safety timeout unless --timeout is passed explicitly.
   - --live (alias: --no-index) forces a live filesystem traversal. It never
     reads, opens, creates, or refreshes the SQLite index, including for full-path
     (-F) searches.
@@ -372,7 +373,7 @@ where
 {
     let args: Vec<String> = arguments.into_iter().collect();
     let mut opts = Options {
-        timeout_dur: Duration::from_secs(6),
+        timeout_dur: None,
         timeout_explicit: false,
         force_pattern_mode: false,
         long_format: false,
@@ -514,11 +515,11 @@ where
                 if i >= args.len() {
                     return Err("--timeout requires a duration".to_string());
                 }
-                opts.timeout_dur = parse_duration(&args[i])?;
+                opts.timeout_dur = Some(parse_duration(&args[i])?);
                 opts.timeout_explicit = true;
             }
             _ if arg.starts_with("--timeout=") => {
-                opts.timeout_dur = parse_duration(arg.trim_start_matches("--timeout="))?;
+                opts.timeout_dur = Some(parse_duration(&arg["--timeout=".len()..])?);
                 opts.timeout_explicit = true;
             }
             "--threads" => {
@@ -892,6 +893,12 @@ pub(crate) fn parse_color_when(v: &str) -> Result<ColorWhen, String> {
     }
 }
 
+fn apply_snapshot_refresh_timeout(opts: &mut Options) {
+    if opts.snapshot_refresh && !opts.timeout_explicit {
+        opts.timeout_dur = Some(SNAPSHOT_REFRESH_TIMEOUT);
+    }
+}
+
 pub(crate) fn cli_main() -> ExitCode {
     if env::args_os().skip(1).any(|arg| arg == "--build-info") {
         fsx::build_info::print_json(fsx::build_info::current(
@@ -909,9 +916,7 @@ pub(crate) fn cli_main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if opts.snapshot_refresh && !opts.timeout_explicit {
-        opts.timeout_dur = SNAPSHOT_REFRESH_TIMEOUT;
-    }
+    apply_snapshot_refresh_timeout(&mut opts);
     #[cfg(feature = "index")]
     if let Some(root) = opts.index_refresh.as_deref() {
         let result = opts
@@ -1015,10 +1020,6 @@ pub(crate) fn cli_main() -> ExitCode {
             }
         }
     }
-    let effective_threads = effective_threads_override(&opts, content_spec.as_ref());
-    let _ = ThreadPoolBuilder::new()
-        .num_threads(effective_threads)
-        .build_global();
     let mut cache = DirStatsCache {
         map: HashMap::new(),
         bytes_map: HashMap::new(),
@@ -1038,36 +1039,29 @@ pub(crate) fn cli_main() -> ExitCode {
         && !opts.snapshot_refresh
         && content_spec.is_none();
     #[cfg(feature = "index")]
-    let use_watched_index = if opts.index_if_watched || implicit_watched_index {
-        match clean_watcher_covers_search(&opts, content_spec.as_ref()) {
-            Ok(covered) => covered,
-            Err(e) => {
-                eprintln!("{}", e.trim());
-                return ExitCode::from(1);
-            }
-        }
+    let indexed = if opts.recent_limit.is_some() {
+        run_recent_indexed(&opts, &mut cache, &colors).map(Some)
+    } else if opts.index_mode || opts.index_if_watched || implicit_watched_index {
+        run_indexed(
+            &opts,
+            content_spec.as_ref(),
+            &mut cache,
+            &colors,
+            !opts.index_mode,
+        )
     } else {
-        false
-    };
-    #[cfg(feature = "index")]
-    let result = if opts.recent_limit.is_some() {
-        run_recent_indexed(&opts, &mut cache, &colors)
-    } else if opts.index_mode || use_watched_index {
-        run_indexed(&opts, content_spec.as_ref(), &mut cache, &colors)
-    } else if let Some(spec) = content_spec {
-        run_contains_all(&opts, spec, &mut cache, &colors)
-    } else if opts.force_full {
-        run_full(&opts, &mut cache, &colors)
-    } else {
-        run_standard(&opts, &mut cache, &colors)
+        Ok(None)
     };
     #[cfg(not(feature = "index"))]
-    let result = if let Some(spec) = content_spec {
-        run_contains_all(&opts, spec, &mut cache, &colors)
-    } else if opts.force_full {
-        run_full(&opts, &mut cache, &colors)
-    } else {
-        run_standard(&opts, &mut cache, &colors)
+    let indexed = Ok(None);
+    let result = match indexed {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => match content_spec {
+            Some(spec) => run_contains_all(&opts, spec, &mut cache, &colors),
+            None if opts.force_full => run_full(&opts, &mut cache, &colors),
+            None => run_standard(&opts, &mut cache, &colors),
+        },
+        Err(error) => Err(error),
     };
     match result {
         Ok(run) => {
@@ -1185,6 +1179,110 @@ mod tests {
     use super::*;
 
     #[test]
+    fn foreground_search_has_no_default_deadline() {
+        for arguments in [
+            vec!["needle"],
+            vec!["--live", "-F", "needle", "/tmp"],
+            vec![
+                "--live",
+                "--contains-all",
+                "needle",
+                "other",
+                "--path",
+                "/tmp",
+            ],
+        ] {
+            let mut options = parse_args_from(arguments.into_iter().map(str::to_string))
+                .expect("valid foreground search");
+            apply_snapshot_refresh_timeout(&mut options);
+            assert!(options.timeout_dur.is_none());
+            assert!(!options.timeout_explicit);
+        }
+    }
+
+    #[test]
+    fn explicit_deadlines_preserve_seconds_minutes_and_immediate_zero() {
+        for (arguments, seconds) in [
+            (vec!["--timeout", "0", "needle"], 0),
+            (vec!["--timeout=0", "needle"], 0),
+            (vec!["--timeout", "9", "needle"], 9),
+            (vec!["--timeout=9s", "needle"], 9),
+            (vec!["--timeout", "2m", "needle"], 120),
+            (vec!["--timeout=2m", "needle"], 120),
+        ] {
+            let mut options = parse_args_from(arguments.into_iter().map(str::to_string))
+                .expect("valid explicit deadline");
+            apply_snapshot_refresh_timeout(&mut options);
+            assert_eq!(options.timeout_dur, Some(Duration::from_secs(seconds)));
+            assert!(options.timeout_explicit);
+        }
+    }
+
+    #[test]
+    fn missing_malformed_and_overflowing_deadlines_are_rejected() {
+        assert!(parse_args_from(["--timeout".to_string()]).is_err());
+        for value in [
+            "",
+            "-1",
+            "+1",
+            "1.5",
+            "1h",
+            "s",
+            "1ms",
+            "off",
+            "--timeout=1",
+            "18446744073709551616",
+            "18446744073709551615m",
+        ] {
+            for arguments in [
+                vec![
+                    "--timeout".to_string(),
+                    value.to_string(),
+                    "needle".to_string(),
+                ],
+                vec![format!("--timeout={value}"), "needle".to_string()],
+            ] {
+                assert!(parse_args_from(arguments.clone()).is_err(), "{arguments:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "index")]
+    fn background_snapshot_refresh_keeps_its_safety_deadline() {
+        let mut options = parse_args_from(
+            ["--snapshot-refresh", "needle"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .expect("background snapshot refresh");
+        assert!(options.timeout_dur.is_none());
+        apply_snapshot_refresh_timeout(&mut options);
+        assert_eq!(options.timeout_dur, Some(Duration::from_secs(24 * 60 * 60)));
+        assert!(!options.timeout_explicit);
+
+        for value in ["0", "2m"] {
+            let mut explicit = parse_args_from(
+                ["--snapshot-refresh", "--timeout", value, "needle"]
+                    .into_iter()
+                    .map(str::to_string),
+            )
+            .expect("explicit background snapshot deadline");
+            apply_snapshot_refresh_timeout(&mut explicit);
+            assert_eq!(explicit.timeout_dur, Some(parse_duration(value).unwrap()));
+            assert!(explicit.timeout_explicit);
+        }
+    }
+
+    #[test]
+    fn help_explains_unlimited_default_and_explicit_zero() {
+        let help = usage();
+        assert!(help.contains("Searches have no time limit by default."));
+        assert!(help.contains("Ctrl+C cancels a foreground search."));
+        assert!(help.contains("--timeout 0 expires immediately; it does not mean unlimited."));
+    }
+
+    #[test]
     fn inline_non_utf8_path_option_keeps_original_bytes() {
         let value = OsString::from_vec(b"--path=/tmp/raw-\xff".to_vec());
         let decoded = inline_option_value(&value, "--path").expect("inline option value");
@@ -1240,6 +1338,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "index")]
     fn diagnostic_status_and_metrics_bounds_parse() {
         let options = parse_args_from(
             [
@@ -1256,6 +1355,14 @@ mod tests {
         assert!(options.watch_status_json);
         assert_eq!(options.watch_metrics_ttl, 7);
         assert_eq!(options.watch_metrics_max_bytes, 4096);
+    }
+
+    #[test]
+    #[cfg(not(feature = "index"))]
+    fn sqlite_free_build_rejects_index_diagnostic_status() {
+        let error = parse_args_from(["--watch-status-json".to_string()])
+            .expect_err("index diagnostics require the optional index feature");
+        assert!(error.contains("built without the index feature"));
     }
 }
 

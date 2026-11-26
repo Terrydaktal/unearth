@@ -13,6 +13,7 @@ mod patterns;
 mod presentation;
 mod scan_status;
 mod search;
+mod streaming;
 
 pub(crate) use cli::{cli_main, fsxd_main};
 #[allow(unused_imports)]
@@ -57,8 +58,6 @@ const SNAPSHOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const SNAPSHOT_REFRESH_MIN_AGE: Duration = Duration::from_secs(30);
 #[cfg(feature = "index")]
 const INDEX_REFRESH_MIN_AGE: Duration = Duration::from_secs(30);
-#[cfg(feature = "index")]
-const INDEX_STREAM_FLUSH_LINES: usize = 1_000;
 #[cfg(feature = "index")]
 const INDEX_INSERT_BATCH_SIZE: usize = 1_000;
 #[cfg(feature = "index")]

@@ -1,14 +1,33 @@
 use super::super::presentation::{
     cache_raw_record_path, can_stream_direct, can_stream_rendered, escape_terminal_text,
-    final_transform_with_dirsizes, render_styled_path, style_enabled, RenderCache, RenderContext,
+    final_transform_with_dirsizes, preliminary_path_sort_needed, render_styled_path, style_enabled,
+    RenderCache, RenderContext,
 };
+use super::super::streaming::StreamingWriter;
 use super::*;
 use regex::RegexBuilder;
-use std::io::{self, BufReader, BufWriter, IsTerminal, Write};
+use std::io::{self, BufReader, IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 
 const QUERY_CONSUMER_STOP: &str = "unearth query consumer stopped after limit";
+const DAEMON_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+
+fn daemon_handshake_timeout(search_timeout: Option<Duration>) -> Duration {
+    // Bound negotiation independently of the optional search deadline. Once the
+    // daemon has accepted the request, an unlimited query must be allowed to
+    // finish even when finding its first match (or no matches) takes longer.
+    search_timeout
+        .filter(|timeout| !timeout.is_zero())
+        .unwrap_or(DAEMON_HANDSHAKE_TIMEOUT)
+}
+
+fn configure_daemon_result_timeout(
+    reader: &BufReader<UnixStream>,
+    search_timeout: Option<Duration>,
+) -> io::Result<()> {
+    reader.get_ref().set_read_timeout(search_timeout)
+}
 
 fn needs_recursive_indexed_dirsize(opts: &Options) -> bool {
     opts.sizes
@@ -231,33 +250,102 @@ pub(crate) fn recent_refresh_threads(opts: &Options, root: &Path) -> usize {
         .clamp(1, 16)
 }
 
+/// A global activity cursor wins for broad roots and small limits, but can
+/// read the entire index to find a single old file below a tiny subtree.
+/// Bound both probes: even a tree of empty directories or one huge leaf
+/// cannot turn plan selection itself into a full scan.
+fn prefer_local_recent_plan(
+    conn: &Connection,
+    root: &str,
+    prefix: &str,
+    end: &str,
+) -> Result<bool, String> {
+    if root == "/" {
+        return Ok(false);
+    }
+    let mut dirs = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM dirs WHERE path>=?1 AND path<?2 LIMIT 1 OFFSET 31)",
+        )
+        .map_err(|e| e.to_string())?;
+    if dirs
+        .query_row([prefix, end], |r| r.get::<_, bool>(0))
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    conn.prepare_cached(
+        "SELECT NOT EXISTS(
+        SELECT 1 FROM dirs d CROSS JOIN entries e INDEXED BY idx_entries_dir ON e.dir_id=d.id
+        WHERE d.path=?1 OR (d.path>=?2 AND d.path<?3) LIMIT 1 OFFSET 511
+    )",
+    )
+    .map_err(|e| e.to_string())?
+    .query_row([root, prefix, end], |r| r.get(0))
+    .map_err(|e| e.to_string())
+}
+
+fn recent_query_base(local: bool) -> String {
+    let from = if local {
+        "dirs d CROSS JOIN entries e INDEXED BY idx_entries_dir_kind_activity ON e.dir_id=d.id"
+    } else {
+        "entries e INDEXED BY idx_entries_kind_activity JOIN dirs d ON e.dir_id=d.id"
+    };
+    format!(
+        "SELECT d.path, s.value, e.activity, e.size FROM {from}
+        JOIN strings s ON e.name_id=s.id
+        WHERE e.kind=? AND e.activity IS NOT NULL AND (d.path=? OR (d.path>=? AND d.path<?))"
+    )
+}
+
+// The original global index is (kind, activity DESC, rowid ASC). Preserve
+// which equal-timestamp rows win the per-kind limit for either scan direction.
+fn recent_order_sql(order: SortOrder) -> &'static str {
+    match order {
+        SortOrder::Asc => " ORDER BY e.activity ASC, e.rowid DESC",
+        SortOrder::Desc => " ORDER BY e.activity DESC, e.rowid ASC",
+    }
+}
+
 pub(crate) fn run_recent_indexed(
     opts: &Options,
     cache: &mut DirStatsCache,
     colors: &ColorSpec,
 ) -> Result<SearchRun, String> {
-    if let Some(result) = run_indexed_via_daemon(opts, None, cache, colors)? {
-        return Ok(result);
+    if let Some(expired) = immediate_timeout(opts) {
+        return Ok(expired);
     }
+    let prepared = SearchDatabase::open(recent_query_from_opts(opts)?)?;
+    let live = watch_state_covers_root(&prepared.conn, &prepared.root_key)?;
+    if live {
+        if let Some(result) = run_indexed_via_daemon(opts, &prepared, cache, colors)? {
+            return Ok(result);
+        }
+    }
+    let SearchDatabase {
+        root_key,
+        terms,
+        conn,
+        ..
+    } = prepared;
     let limit = opts
         .recent_limit
         .ok_or_else(|| "--recent requires a positive integer".to_string())?;
-    let (root_raw, terms) = recent_query_from_opts(opts)?;
-    let root = fs::canonicalize(&root_raw).map_err(|e| e.to_string())?;
-    let root_key = normalize_index_dir(&root);
     let root_prefix = index_path_prefix(&root_key);
     let root_prefix_end = format!("{}0", root_prefix.trim_end_matches('/'));
-    let conn = open_index_db_for_search()?;
     let covering_root = covering_index_root(&conn, &root_key)?;
     let refresh_root = covering_root.as_deref().unwrap_or(&root_key).to_string();
-    let live = watch_state_covers_root(&conn, &root_key)?;
-    drop(conn);
-    if !live {
+    // A failed socket attempt can span a watcher transition.
+    let live = live && watch_state_covers_root(&conn, &root_key)?;
+    let conn = if live {
+        conn
+    } else {
+        drop(conn);
         let mut refresh_opts = opts.clone();
         refresh_opts.threads_override = recent_refresh_threads(opts, Path::new(&refresh_root));
         refresh_index_root(&refresh_root, &refresh_opts)?;
-    }
-    let conn = open_index_db_for_search()?;
+        open_index_db_for_search()?
+    };
     let fts_ready = index_search_is_ready(&conn);
     let mut regexes = Vec::with_capacity(terms.len());
     for term in &terms {
@@ -273,10 +361,6 @@ pub(crate) fn run_recent_indexed(
     let stdout_is_tty = io::stdout().is_terminal();
     let use_style = style_enabled(opts, stdout_is_tty);
     let order = opts.sort_order.unwrap_or(SortOrder::Desc);
-    let order_sql = match order {
-        SortOrder::Asc => "ASC",
-        SortOrder::Desc => "DESC",
-    };
     let base_name_expr = "lower(s.value)";
     let full_path_expr =
         "lower((CASE WHEN d.path = '/' THEN '/' || s.value ELSE d.path || '/' || s.value END) || CASE WHEN e.kind = 1 THEN '/' ELSE '' END)";
@@ -285,15 +369,12 @@ pub(crate) fn run_recent_indexed(
     } else {
         base_name_expr
     };
-    let mut sql = String::from(
-        "SELECT d.path, s.value, e.activity, e.size
-         FROM entries e INDEXED BY idx_entries_kind_activity
-         JOIN dirs d ON e.dir_id = d.id
-         JOIN strings s ON e.name_id = s.id
-         WHERE e.kind = ?
-           AND e.activity IS NOT NULL
-           AND (d.path = ? OR (d.path >= ? AND d.path < ?))",
-    );
+    let mut sql = recent_query_base(prefer_local_recent_plan(
+        &conn,
+        &root_key,
+        &root_prefix,
+        &root_prefix_end,
+    )?);
     let mut term_params = Vec::<String>::new();
     for term in &terms {
         if let Some((condition, extra_params)) = sql_prefilter_for_term(
@@ -310,9 +391,7 @@ pub(crate) fn run_recent_indexed(
             term_params.extend(extra_params);
         }
     }
-    sql.push_str(&format!(
-        " ORDER BY e.activity {order_sql} LIMIT ? OFFSET ?"
-    ));
+    sql.push_str(recent_order_sql(order));
     let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
 
     let kinds: &[i64] = if opts.force_file {
@@ -323,29 +402,20 @@ pub(crate) fn run_recent_indexed(
         &[0, 1, 2]
     };
     let mut results = Vec::with_capacity(limit.saturating_mul(kinds.len()));
-    let batch_size = limit.max(64).saturating_mul(4);
     for &kind in kinds {
-        let mut offset = 0usize;
+        if limit == 0 {
+            continue;
+        }
         let mut visible_for_kind = 0usize;
-        while visible_for_kind < limit {
+        {
             let mut query_params = Vec::<rusqlite::types::Value>::with_capacity(
-                6usize.saturating_add(term_params.len()),
+                4usize.saturating_add(term_params.len()),
             );
             query_params.push(kind.into());
             query_params.push(root_key.clone().into());
             query_params.push(root_prefix.clone().into());
             query_params.push(root_prefix_end.clone().into());
             query_params.extend(term_params.iter().cloned().map(Into::into));
-            query_params.push(
-                i64::try_from(batch_size)
-                    .map_err(|_| "recent batch too large".to_string())?
-                    .into(),
-            );
-            query_params.push(
-                i64::try_from(offset)
-                    .map_err(|_| "recent offset too large".to_string())?
-                    .into(),
-            );
             let rows = stmt
                 .query_map(params_from_iter(query_params.iter()), |row| {
                     Ok((
@@ -357,10 +427,8 @@ pub(crate) fn run_recent_indexed(
                 })
                 .map_err(|e| e.to_string())?;
 
-            let mut fetched = 0usize;
             for row in rows {
                 let (dir_path, name, activity, size) = row.map_err(|e| e.to_string())?;
-                fetched += 1;
                 let mut path = if dir_path == "/" {
                     format!("/{}", name)
                 } else {
@@ -402,10 +470,6 @@ pub(crate) fn run_recent_indexed(
                     break;
                 }
             }
-            if fetched < batch_size {
-                break;
-            }
-            offset = offset.saturating_add(batch_size);
         }
     }
     results.sort_unstable_by(|a, b| {
@@ -473,10 +537,6 @@ where
         );
     }
     let order = opts.sort_order.unwrap_or(SortOrder::Desc);
-    let order_sql = match order {
-        SortOrder::Asc => "ASC",
-        SortOrder::Desc => "DESC",
-    };
     let base_name_expr = "lower(s.value)";
     let full_path_expr =
         "lower((CASE WHEN d.path = '/' THEN '/' || s.value ELSE d.path || '/' || s.value END) || CASE WHEN e.kind = 1 THEN '/' ELSE '' END)";
@@ -485,15 +545,12 @@ where
     } else {
         base_name_expr
     };
-    let mut sql = String::from(
-        "SELECT d.path, s.value, e.activity, e.size
-         FROM entries e INDEXED BY idx_entries_kind_activity
-         JOIN dirs d ON e.dir_id = d.id
-         JOIN strings s ON e.name_id = s.id
-         WHERE e.kind = ?
-           AND e.activity IS NOT NULL
-           AND (d.path = ? OR (d.path >= ? AND d.path < ?))",
-    );
+    let mut sql = recent_query_base(prefer_local_recent_plan(
+        conn,
+        &root_key,
+        &root_prefix,
+        &root_prefix_end,
+    )?);
     let mut term_params = Vec::<String>::new();
     for term in &terms {
         if let Some((condition, extra_params)) = sql_prefilter_for_term(
@@ -510,9 +567,7 @@ where
             term_params.extend(extra_params);
         }
     }
-    sql.push_str(&format!(
-        " ORDER BY e.activity {order_sql} LIMIT ? OFFSET ?"
-    ));
+    sql.push_str(recent_order_sql(order));
     let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let kinds: &[i64] = if opts.force_file {
         &[0]
@@ -521,29 +576,20 @@ where
     } else {
         &[0, 1, 2]
     };
-    let batch_size = limit.max(64).saturating_mul(4);
     for &kind in kinds {
-        let mut offset = 0usize;
+        if limit == 0 {
+            continue;
+        }
         let mut visible_for_kind = 0usize;
-        while visible_for_kind < limit {
+        {
             let mut query_params = Vec::<rusqlite::types::Value>::with_capacity(
-                6usize.saturating_add(term_params.len()),
+                4usize.saturating_add(term_params.len()),
             );
             query_params.push(kind.into());
             query_params.push(root_key.clone().into());
             query_params.push(root_prefix.clone().into());
             query_params.push(root_prefix_end.clone().into());
             query_params.extend(term_params.iter().cloned().map(Into::into));
-            query_params.push(
-                i64::try_from(batch_size)
-                    .map_err(|_| "recent batch too large".to_string())?
-                    .into(),
-            );
-            query_params.push(
-                i64::try_from(offset)
-                    .map_err(|_| "recent offset too large".to_string())?
-                    .into(),
-            );
             let rows = stmt
                 .query_map(params_from_iter(query_params.iter()), |row| {
                     Ok((
@@ -554,10 +600,8 @@ where
                     ))
                 })
                 .map_err(|e| e.to_string())?;
-            let mut fetched = 0usize;
             for row in rows {
                 let (dir_path, name, activity, size) = row.map_err(|e| e.to_string())?;
-                fetched += 1;
                 let mut path = if dir_path == "/" {
                     format!("/{}", name)
                 } else {
@@ -599,10 +643,6 @@ where
                     break;
                 }
             }
-            if fetched < batch_size {
-                break;
-            }
-            offset = offset.saturating_add(batch_size);
         }
     }
     Ok(())
@@ -770,6 +810,27 @@ pub(crate) fn read_query_results<F>(
 where
     F: FnMut(SearchResult) -> Result<(), String>,
 {
+    read_query_results_with_readiness(reader, |result, _| emit(result))
+}
+
+/// Test only the bytes already buffered: filling the buffer here could itself
+/// block and hide output from all preceding records behind a partial next frame.
+fn next_query_frame_is_buffered(reader: &BufReader<UnixStream>) -> bool {
+    let buffered = reader.buffer();
+    let Some(length_bytes) = buffered.get(..4) else {
+        return false;
+    };
+    let length = u32::from_le_bytes(length_bytes.try_into().expect("four-byte frame length"));
+    buffered.len() - 4 >= length as usize
+}
+
+fn read_query_results_with_readiness<F>(
+    reader: &mut BufReader<UnixStream>,
+    mut emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(SearchResult, bool) -> Result<(), String>,
+{
     loop {
         let mut length = [0u8; 4];
         reader.read_exact(&mut length).map_err(|e| e.to_string())?;
@@ -795,22 +856,56 @@ where
                 .map_err(|_| "invalid size field".to_string())?,
         );
         let path = String::from_utf8(frame[17..].to_vec()).map_err(|e| e.to_string())?;
-        emit(SearchResult {
-            path,
-            path_encoded: true,
-            is_dir,
-            is_symlink,
-            metadata: None,
-            indexed_activity_nanos: (activity != i64::MIN).then_some(activity),
-            indexed_size: (size >= 0 && size != i64::MIN).then_some(size as u64),
-        })?;
+        emit(
+            SearchResult {
+                path,
+                path_encoded: true,
+                is_dir,
+                is_symlink,
+                metadata: None,
+                indexed_activity_nanos: (activity != i64::MIN).then_some(activity),
+                indexed_size: (size >= 0 && size != i64::MIN).then_some(size as u64),
+            },
+            next_query_frame_is_buffered(reader),
+        )?;
     }
     Ok(())
 }
 
-pub(crate) fn run_indexed_via_daemon(
+struct SearchDatabase {
+    root: PathBuf,
+    root_key: String,
+    terms: Vec<String>,
+    conn: Connection,
+}
+
+impl SearchDatabase {
+    fn open((root, terms): (PathBuf, Vec<String>)) -> Result<Self, String> {
+        let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+        let root_key = normalize_index_dir(&root);
+        Ok(Self {
+            root,
+            root_key,
+            terms,
+            conn: open_index_db_for_search()?,
+        })
+    }
+}
+
+fn immediate_timeout(opts: &Options) -> Option<SearchRun> {
+    opts.timeout_dur
+        .is_some_and(|timeout| timeout.is_zero())
+        .then(|| SearchRun {
+            lines: Vec::new(),
+            timed_out: true,
+            incomplete: false,
+        })
+}
+
+// The caller checks live coverage immediately before attempting the socket.
+fn run_indexed_via_daemon(
     opts: &Options,
-    content_spec: Option<&ContainsAllSpec>,
+    prepared: &SearchDatabase,
     cache: &mut DirStatsCache,
     colors: &ColorSpec,
 ) -> Result<Option<SearchRun>, String> {
@@ -828,20 +923,6 @@ pub(crate) fn run_indexed_via_daemon(
     {
         return Ok(None);
     }
-    let (root_raw, terms) = if opts.recent_limit.is_some() {
-        recent_query_from_opts(opts)?
-    } else {
-        indexed_root_from_opts(opts, content_spec)?
-    };
-    let root = fs::canonicalize(&root_raw).map_err(|e| e.to_string())?;
-    let root_key = normalize_index_dir(&root);
-    let status_conn = match open_index_db_for_search() {
-        Ok(conn) => conn,
-        Err(_) => return Ok(None),
-    };
-    if !watch_state_covers_root(&status_conn, &root_key)? {
-        return Ok(None);
-    }
     let mut stream = match UnixStream::connect(&socket) {
         Ok(stream) => stream,
         Err(_) => return Ok(None),
@@ -850,58 +931,65 @@ pub(crate) fn run_indexed_via_daemon(
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
     stream
-        .set_read_timeout(Some(opts.timeout_dur))
+        .set_read_timeout(Some(daemon_handshake_timeout(opts.timeout_dur)))
         .map_err(|e| e.to_string())?;
-    if write_query_request(&mut stream, opts, &root, &terms).is_err() {
+    if write_query_request(&mut stream, opts, &prepared.root, &prepared.terms).is_err() {
         return Ok(None);
     }
     let mut reader = match begin_query_results(stream)? {
         Some(reader) => reader,
         None => return Ok(None),
     };
+    configure_daemon_result_timeout(&reader, opts.timeout_dur).map_err(|e| e.to_string())?;
     let stdout_is_tty = io::stdout().is_terminal();
     let use_style = style_enabled(opts, stdout_is_tty);
     if opts.recent_limit.is_none() && can_stream_direct(opts, use_style) {
         let stdout = io::stdout();
-        let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
+        let mut output = StreamingWriter::new(64 * 1024, stdout.lock());
         let mut cache_state = if opts.cache_output {
             init_raw_cache_state()
         } else {
             None
         };
         let mut emitted = 0usize;
-        let result = read_query_results(&mut reader, |result| {
-            if opts.limit.is_some_and(|limit| emitted >= limit) {
-                return Err(QUERY_CONSUMER_STOP.to_string());
-            }
-            if let Some(state) = cache_state.as_mut() {
-                cache_raw_record_path(&result.path, result.is_dir, result.path_encoded, state);
-            }
-            if opts.index_binary {
-                write_binary_path_record(&mut output, &result.path, result.path_encoded)
-                    .map_err(|e| e.to_string())?;
-            } else {
-                let display_path = if opts.lossless_paths && !result.path_encoded {
-                    fsx::encode_lossless_path(Path::new(&result.path))
+        let result =
+            read_query_results_with_readiness(&mut reader, |result, next_frame_buffered| {
+                if opts.limit.is_some_and(|limit| emitted >= limit) {
+                    return Err(QUERY_CONSUMER_STOP.to_string());
+                }
+                if let Some(state) = cache_state.as_mut() {
+                    cache_raw_record_path(&result.path, result.is_dir, result.path_encoded, state);
+                }
+                if opts.index_binary {
+                    write_binary_path_record(&mut output, &result.path, result.path_encoded)
+                        .map_err(|e| e.to_string())?;
                 } else {
-                    result.path.clone()
-                };
-                output
-                    .write_all(escape_terminal_text(&display_path).as_bytes())
-                    .and_then(|_| output.write_all(b"\n"))
-                    .map_err(|e| e.to_string())?;
-            }
-            emitted += 1;
-            Ok(())
-        });
+                    let display_path = if opts.lossless_paths && !result.path_encoded {
+                        fsx::encode_lossless_path(Path::new(&result.path))
+                    } else {
+                        result.path.clone()
+                    };
+                    output
+                        .write_all(escape_terminal_text(&display_path).as_bytes())
+                        .and_then(|_| output.write_all(b"\n"))
+                        .map_err(|e| e.to_string())?;
+                }
+                emitted += 1;
+                output.finish_row().map_err(|e| e.to_string())?;
+                output.flush_if_due().map_err(|e| e.to_string())?;
+                if !next_frame_buffered {
+                    output.flush_pending().map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            });
         if let Err(error) = result {
             if error != QUERY_CONSUMER_STOP {
                 return Err(format!("indexed query failed after output: {error}"));
             }
         }
         output.flush().map_err(|e| e.to_string())?;
-        if let Some(mut state) = cache_state {
-            let _ = state.cache.flush();
+        if let Some(state) = cache_state {
+            let _ = state.cache.finish();
         }
         return Ok(Some(SearchRun {
             lines: Vec::new(),
@@ -911,7 +999,7 @@ pub(crate) fn run_indexed_via_daemon(
     }
     if can_stream_rendered(opts) {
         let stdout = io::stdout();
-        let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
+        let mut output = StreamingWriter::new(64 * 1024, stdout.lock());
         let mut render_cache = RenderCache::default();
         let mut cache_state = opts.cache_output.then(init_raw_cache_state).flatten();
         let mut context = RenderContext {
@@ -923,7 +1011,7 @@ pub(crate) fn run_indexed_via_daemon(
             cache: &mut render_cache,
         };
         let mut emitted = 0usize;
-        let result = read_query_results(&mut reader, |row| {
+        let result = read_query_results_with_readiness(&mut reader, |row, next_frame_buffered| {
             if let Some(state) = cache_state.as_mut() {
                 cache_raw_record_path(&row.path, row.is_dir, row.path_encoded, state);
             }
@@ -937,8 +1025,10 @@ pub(crate) fn run_indexed_via_daemon(
             writeln!(output, "{}", render_styled_path(&row, &mut context))
                 .map_err(|e| e.to_string())?;
             emitted += 1;
-            if emitted == 1 {
-                output.flush().map_err(|e| e.to_string())?;
+            output.finish_row().map_err(|e| e.to_string())?;
+            output.flush_if_due().map_err(|e| e.to_string())?;
+            if !next_frame_buffered {
+                output.flush_pending().map_err(|e| e.to_string())?;
             }
             Ok(())
         });
@@ -948,8 +1038,8 @@ pub(crate) fn run_indexed_via_daemon(
             }
         }
         output.flush().map_err(|e| e.to_string())?;
-        if let Some(mut state) = cache_state {
-            let _ = state.cache.flush();
+        if let Some(state) = cache_state {
+            let _ = state.cache.finish();
         }
         return Ok(Some(SearchRun {
             lines: Vec::new(),
@@ -980,7 +1070,7 @@ pub(crate) fn run_indexed_via_daemon(
             }
         });
         results.truncate(limit);
-    } else {
+    } else if preliminary_path_sort_needed(opts) {
         results.sort_by(|a, b| a.path.cmp(&b.path));
     }
     Ok(Some(SearchRun {
@@ -993,7 +1083,13 @@ pub(crate) fn run_indexed_via_daemon(
             cache,
             None,
             |items, cache| {
-                let _ = populate_indexed_dirsize_cache(&status_conn, &root_key, items, opts, cache);
+                let _ = populate_indexed_dirsize_cache(
+                    &prepared.conn,
+                    &prepared.root_key,
+                    items,
+                    opts,
+                    cache,
+                );
             },
         ),
         timed_out: false,
@@ -1006,13 +1102,38 @@ pub(crate) fn run_indexed(
     content_spec: Option<&ContainsAllSpec>,
     cache: &mut DirStatsCache,
     colors: &ColorSpec,
-) -> Result<SearchRun, String> {
-    if let Some(result) = run_indexed_via_daemon(opts, content_spec, cache, colors)? {
-        return Ok(result);
+    watched_only: bool,
+) -> Result<Option<SearchRun>, String> {
+    if let Some(expired) = immediate_timeout(opts) {
+        return Ok(Some(expired));
     }
-    let (root_raw, terms) = indexed_root_from_opts(opts, content_spec)?;
-    let root = fs::canonicalize(&root_raw).map_err(|e| e.to_string())?;
-    let root_key = normalize_index_dir(&root);
+    let prepared = SearchDatabase::open(indexed_root_from_opts(opts, content_spec)?)?;
+    let clean = watch_state_covers_root(&prepared.conn, &prepared.root_key)?;
+    if clean {
+        if let Some(result) = run_indexed_via_daemon(opts, &prepared, cache, colors)? {
+            return Ok(Some(result));
+        }
+    }
+    let clean = clean && watch_state_covers_root(&prepared.conn, &prepared.root_key)?;
+    if watched_only && !clean {
+        return Ok(None);
+    }
+    run_local_indexed(opts, prepared, clean, cache, colors).map(Some)
+}
+
+fn run_local_indexed(
+    opts: &Options,
+    prepared: SearchDatabase,
+    clean_index: bool,
+    cache: &mut DirStatsCache,
+    colors: &ColorSpec,
+) -> Result<SearchRun, String> {
+    let SearchDatabase {
+        root_key,
+        terms,
+        conn,
+        ..
+    } = prepared;
     let root_prefix = index_path_prefix(&root_key);
     let mut type_flag = if opts.force_dir {
         Some(TypeFlag::Dir)
@@ -1034,11 +1155,9 @@ pub(crate) fn run_indexed(
                 .map_err(|e| format!("Invalid regex: {}", e))?,
         );
     }
-    let conn = open_index_db_for_search()?;
     let fts_ready = index_search_is_ready(&conn);
     let covering_root = covering_index_root(&conn, &root_key)?;
     let refresh_root = covering_root.as_deref().unwrap_or(&root_key);
-    let clean_index = watch_state_covers_root(&conn, &root_key)?;
     if !clean_index {
         spawn_index_refresh(refresh_root, opts, covering_root.is_none());
     }
@@ -1104,7 +1223,7 @@ pub(crate) fn run_indexed(
 
     if can_stream_direct(opts, use_style) || render_stream {
         let stdout = io::stdout();
-        let mut lock = BufWriter::with_capacity(64 * 1024, stdout.lock());
+        let mut lock = StreamingWriter::new(64 * 1024, stdout.lock());
         let mut render_cache = RenderCache::default();
         let mut context = RenderContext {
             use_style,
@@ -1119,10 +1238,13 @@ pub(crate) fn run_indexed(
         } else {
             None
         };
-        let mut written_since_flush = 0usize;
         let mut emitted = 0usize;
 
         for row in rows {
+            // Rejected SQL candidates still count as scan activity: do not
+            // strand a previously accepted row while many candidates fail the
+            // final regex, visibility, or path filters.
+            lock.flush_if_due().map_err(|e| e.to_string())?;
             let (dir_path, name, kind, _mtime, _size, _activity) =
                 row.map_err(|e| e.to_string())?;
             let is_dir = kind == 1;
@@ -1189,15 +1311,11 @@ pub(crate) fn run_indexed(
                     .map_err(|e| e.to_string())?;
             }
             emitted += 1;
-            written_since_flush += 1;
-            if emitted == 1 || written_since_flush >= INDEX_STREAM_FLUSH_LINES {
-                lock.flush().map_err(|e| e.to_string())?;
-                written_since_flush = 0;
-            }
+            lock.finish_row().map_err(|e| e.to_string())?;
         }
         lock.flush().map_err(|e| e.to_string())?;
-        if let Some(mut state) = cache_state {
-            let _ = state.cache.flush();
+        if let Some(state) = cache_state {
+            let _ = state.cache.finish();
         }
         return Ok(SearchRun {
             lines: Vec::new(),
@@ -1253,7 +1371,9 @@ pub(crate) fn run_indexed(
             indexed_size: size.and_then(|value| u64::try_from(value).ok()),
         });
     }
-    results.sort_by(|a, b| a.path.cmp(&b.path));
+    if preliminary_path_sort_needed(opts) {
+        results.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     Ok(SearchRun {
         lines: final_transform_with_dirsizes(
             results,
@@ -1274,20 +1394,210 @@ pub(crate) fn run_indexed(
     })
 }
 
-pub(crate) fn clean_watcher_covers_search(
-    opts: &Options,
-    content_spec: Option<&ContainsAllSpec>,
-) -> Result<bool, String> {
-    let (root_raw, _) = indexed_root_from_opts(opts, content_spec)?;
-    let root = fs::canonicalize(&root_raw).map_err(|e| e.to_string())?;
-    let root_key = normalize_index_dir(&root);
-    let conn = open_index_db_for_search()?;
-    watch_state_covers_root(&conn, &root_key)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_recent_plan_keeps_equal_time_cutoff_and_caps_both_probes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dirs(id INTEGER PRIMARY KEY,path TEXT UNIQUE);
+             CREATE TABLE strings(id INTEGER PRIMARY KEY,value TEXT UNIQUE);
+             CREATE TABLE entries(id INTEGER PRIMARY KEY,dir_id INTEGER,name_id INTEGER,kind INTEGER,activity INTEGER,size INTEGER);
+             CREATE INDEX idx_entries_kind_activity ON entries(kind,activity DESC);
+             CREATE INDEX idx_entries_dir ON entries(dir_id);
+             CREATE INDEX idx_entries_dir_kind_activity ON entries(dir_id,kind,activity DESC);
+             INSERT INTO dirs VALUES(1,'/base'),(2,'/base/sub'),(3,'/baseX');
+             INSERT INTO strings VALUES(1,'first'),(2,'second'),(3,'third'),(4,'outside');
+             INSERT INTO entries VALUES (1,2,1,0,9,0),(2,1,2,0,9,0),(3,2,3,0,9,0),(4,3,4,0,12,0);"
+        ).unwrap();
+        assert!(prefer_local_recent_plan(&conn, "/base", "/base/", "/base0").unwrap());
+        assert!(!prefer_local_recent_plan(&conn, "/", "/", "0").unwrap());
+        for local in [true, false] {
+            for (order, expected) in [(SortOrder::Desc, "first"), (SortOrder::Asc, "third")] {
+                let sql = recent_query_base(local) + recent_order_sql(order) + " LIMIT 1";
+                let name: String = conn
+                    .query_row(&sql, params![0, "/base", "/base/", "/base0"], |r| r.get(1))
+                    .unwrap();
+                assert_eq!(name, expected);
+            }
+        }
+        conn.execute_batch(
+            "WITH RECURSIVE x(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM x WHERE n<32)
+                    INSERT INTO dirs(path) SELECT '/base/empty' || n FROM x;",
+        )
+        .unwrap();
+        assert!(!prefer_local_recent_plan(&conn, "/base", "/base/", "/base0").unwrap());
+        conn.execute_batch(
+            "DELETE FROM dirs WHERE path LIKE '/base/empty%';
+            WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x WHERE n<509)
+                    INSERT INTO entries(dir_id,kind,activity,name_id) SELECT 1,0,n,1 FROM x;",
+        )
+        .unwrap();
+        assert!(!prefer_local_recent_plan(&conn, "/base", "/base/", "/base0").unwrap());
+    }
+
+    fn result_frame(path: &[u8]) -> Vec<u8> {
+        // Independent protocol fixture: flags, activity, size, then path bytes.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(17u32 + path.len() as u32).to_le_bytes());
+        frame.push(0);
+        frame.extend_from_slice(&i64::MIN.to_le_bytes());
+        frame.extend_from_slice(&4i64.to_le_bytes());
+        frame.extend_from_slice(path);
+        frame
+    }
+
+    #[test]
+    fn buffered_daemon_burst_does_not_request_a_flush_per_result() {
+        let (reader, mut peer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        for number in 0..32 {
+            bytes.extend_from_slice(&result_frame(format!("/r/{number}").as_bytes()));
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        peer.write_all(&bytes).unwrap();
+        let mut reader = BufReader::new(reader);
+        let mut paths = Vec::new();
+        read_query_results_with_readiness(&mut reader, |row, next_frame_buffered| {
+            assert!(next_frame_buffered, "complete burst is already buffered");
+            paths.push(row.path);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            paths,
+            (0..32)
+                .map(|number| format!("/r/{number}"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn daemon_readiness_publishes_rows_before_partial_next_headers_and_bodies() {
+        for split in [2, 4, 12] {
+            let first = result_frame(b"/r/first");
+            let second = result_frame(b"/r/second");
+            let third = result_frame(b"/r/third");
+            let (reader, mut peer) = UnixStream::pair().unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            // The first record is complete, but the next length/body is not.
+            let mut initial = first;
+            initial.extend_from_slice(&second[..split]);
+            peer.write_all(&initial).unwrap();
+            let (sent, received) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut reader = BufReader::new(reader);
+                read_query_results_with_readiness(&mut reader, |row, next_frame_buffered| {
+                    sent.send((row.path, next_frame_buffered)).unwrap();
+                    Ok(())
+                })
+            });
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                ("/r/first".to_owned(), false),
+                "first output must be publishable before reading the incomplete next frame"
+            );
+            let mut middle = second[split..].to_vec();
+            middle.extend_from_slice(&third[..split]);
+            peer.write_all(&middle).unwrap();
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                ("/r/second".to_owned(), false),
+                "later sparse output must be publishable too"
+            );
+            let mut final_bytes = third[split..].to_vec();
+            final_bytes.extend_from_slice(&0u32.to_le_bytes());
+            peer.write_all(&final_bytes).unwrap();
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(2)).unwrap().0,
+                "/r/third"
+            );
+            worker.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn daemon_readiness_keeps_frame_validation_and_early_consumer_stop() {
+        for bytes in [
+            16u32.to_le_bytes().to_vec(),
+            (QUERY_MAX_FRAME as u32 + 1).to_le_bytes().to_vec(),
+            vec![17, 0, 0, 0, 0, 0],
+            result_frame(b"/r/invalid-\xff"),
+        ] {
+            let (reader, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(&bytes).unwrap();
+            drop(peer);
+            let mut reader = BufReader::new(reader);
+            let mut emitted = false;
+            assert!(read_query_results_with_readiness(&mut reader, |_, _| {
+                emitted = true;
+                Ok(())
+            })
+            .is_err());
+            assert!(!emitted);
+        }
+
+        let (reader, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&result_frame(b"/r/first")).unwrap();
+        let mut reader = BufReader::new(reader);
+        let result = read_query_results_with_readiness(&mut reader, |_, _| {
+            Err(QUERY_CONSUMER_STOP.to_owned())
+        });
+        assert_eq!(result.unwrap_err(), QUERY_CONSUMER_STOP);
+    }
+
+    #[test]
+    fn daemon_handshake_is_bounded_but_unlimited_results_have_no_read_timeout() {
+        assert_eq!(daemon_handshake_timeout(None), Duration::from_secs(6));
+        assert_eq!(
+            daemon_handshake_timeout(Some(Duration::from_secs(60))),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            daemon_handshake_timeout(Some(Duration::from_millis(25))),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            daemon_handshake_timeout(Some(Duration::ZERO)),
+            Duration::from_secs(6)
+        );
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(daemon_handshake_timeout(None)))
+            .unwrap();
+        assert_eq!(stream.read_timeout().unwrap(), Some(Duration::from_secs(6)));
+        let reader = BufReader::new(stream);
+        configure_daemon_result_timeout(&reader, None).unwrap();
+        assert_eq!(reader.get_ref().read_timeout().unwrap(), None);
+        configure_daemon_result_timeout(&reader, Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(
+            reader.get_ref().read_timeout().unwrap(),
+            Some(Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn zero_search_deadline_bypasses_daemon_before_accessing_index_state() {
+        let opts = super::super::super::cli::parse_args_from(
+            ["--timeout", "0", "needle"].into_iter().map(str::to_owned),
+        )
+        .unwrap();
+        let mut cache = DirStatsCache::default();
+        let colors = fsx::colors::parse_ls_colors_value("");
+        let result = run_indexed(&opts, None, &mut cache, &colors, false)
+            .unwrap()
+            .expect("zero timeout must not fall back to an unlimited indexed query");
+        assert!(result.timed_out);
+        assert!(!result.incomplete);
+        assert!(result.lines.is_empty());
+    }
 
     #[cfg(unix)]
     #[test]

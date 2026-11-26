@@ -1,4 +1,6 @@
-use super::filesystem::{root_prefers_single_thread, walk_fast, walk_rayon_worker, PathInfo};
+use super::filesystem::{
+    initialize_search_workers, root_prefers_single_thread, walk_fast, walk_rayon_worker, PathInfo,
+};
 use super::model::{
     ColorSpec, ContainsAllSpec, DirStatsCache, Options, SearchDirMode, SearchResult, SearchRun,
     SortField, TypeFlag,
@@ -9,26 +11,36 @@ use super::patterns::{
 };
 use super::presentation::{
     cache_raw_record_path, can_stream_direct, can_stream_rendered, compile_highlight_spec,
-    escape_terminal_text, final_transform, init_raw_cache_state, render_styled_path, style_enabled,
-    RenderCache, RenderContext,
+    escape_terminal_text, final_transform, init_raw_cache_state, preliminary_path_sort_needed,
+    render_styled_path, style_enabled, RenderCache, RenderContext,
 };
+use super::streaming::StreamingWriter;
 use super::LiveScanStatus;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
-use std::io::{self, BufWriter, IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 struct TimeoutGuard {
-    cancel: Sender<()>,
-    join: Option<std::thread::JoinHandle<()>>,
+    timer: Option<(Sender<()>, std::thread::JoinHandle<()>)>,
 }
 
 impl TimeoutGuard {
-    fn new(duration: std::time::Duration, flag: Arc<AtomicBool>) -> Self {
+    fn new(duration: Option<std::time::Duration>, flag: Arc<AtomicBool>) -> Self {
+        let Some(duration) = duration else {
+            // The normal, unlimited search needs no timer thread or channel.
+            return Self { timer: None };
+        };
+        // An already-expired deadline must not depend on the timer thread
+        // winning a scheduling race against an empty or very small walk.
+        if duration.is_zero() {
+            flag.store(true, Ordering::Relaxed);
+            return Self { timer: None };
+        }
         let (cancel, receiver) = bounded(0);
         let join = std::thread::spawn(move || {
             if receiver.recv_timeout(duration).is_err() {
@@ -36,16 +48,15 @@ impl TimeoutGuard {
             }
         });
         Self {
-            cancel,
-            join: Some(join),
+            timer: Some((cancel, join)),
         }
     }
 }
 
 impl Drop for TimeoutGuard {
     fn drop(&mut self) {
-        let _ = self.cancel.send(());
-        if let Some(join) = self.join.take() {
+        if let Some((cancel, join)) = self.timer.take() {
+            let _ = cancel.send(());
             let _ = join.join();
         }
     }
@@ -63,6 +74,7 @@ pub(crate) fn run_standard(
     cache: &mut DirStatsCache,
     colors: &ColorSpec,
 ) -> Result<SearchRun, String> {
+    initialize_search_workers(opts, None);
     let scan_status = LiveScanStatus::default();
     let stdout_is_tty = io::stdout().is_terminal();
     let use_style = style_enabled(opts, stdout_is_tty);
@@ -188,7 +200,7 @@ pub(crate) fn run_standard(
         }
 
         let stdout = io::stdout();
-        let mut lock = BufWriter::with_capacity(128 * 1024, stdout.lock());
+        let mut lock = StreamingWriter::new(128 * 1024, stdout.lock());
         let mut cache_state = if opts.cache_output {
             init_raw_cache_state()
         } else {
@@ -197,7 +209,7 @@ pub(crate) fn run_standard(
         let mut emitted = 0usize;
         let mut stopped_by_limit = false;
 
-        for chunk in rx {
+        while let Some(chunk) = lock.next_batch(&rx).map_err(|e| e.to_string())? {
             for info in chunk {
                 if opts.limit.is_some_and(|limit| emitted >= limit) {
                     continue;
@@ -218,16 +230,18 @@ pub(crate) fn run_standard(
                     lock.write_all(b"/").map_err(|e| e.to_string())?;
                 }
                 lock.write_all(b"\n").map_err(|e| e.to_string())?;
+                lock.finish_row().map_err(|e| e.to_string())?;
                 emitted += 1;
                 if opts.limit.is_some_and(|limit| emitted >= limit) {
                     timeout_triggered.store(true, Ordering::Relaxed);
                     stopped_by_limit = true;
                 }
             }
+            lock.flush_if_due().map_err(|e| e.to_string())?;
         }
 
-        if let Some(mut state) = cache_state {
-            let _ = state.cache.flush();
+        if let Some(state) = cache_state {
+            let _ = state.cache.finish();
         }
         lock.flush().map_err(|e| e.to_string())?;
         return Ok(SearchRun {
@@ -378,7 +392,7 @@ pub(crate) fn run_standard(
 }
 
 fn stream_rendered_results(
-    batches: impl IntoIterator<Item = Vec<SearchResult>>,
+    batches: Receiver<Vec<SearchResult>>,
     opts: &Options,
     colors: &ColorSpec,
     use_style: bool,
@@ -388,7 +402,7 @@ fn stream_rendered_results(
     status: &LiveScanStatus,
 ) -> Result<SearchRun, String> {
     let stdout = io::stdout();
-    let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
+    let mut output = StreamingWriter::new(64 * 1024, stdout.lock());
     let mut render_cache = RenderCache::default();
     let mut cache_state = opts.cache_output.then(init_raw_cache_state).flatten();
     let mut context = RenderContext {
@@ -404,7 +418,7 @@ fn stream_rendered_results(
     if limited && !opts.cache_output {
         stop.store(true, Ordering::Relaxed);
     }
-    for batch in batches {
+    while let Some(batch) = output.next_batch(&batches).map_err(|e| e.to_string())? {
         for row in batch {
             if let Some(state) = cache_state.as_mut() {
                 cache_raw_record_path(&row.path, row.is_dir, row.path_encoded, state);
@@ -414,11 +428,8 @@ fn stream_rendered_results(
             }
             let text = render_styled_path(&row, &mut context);
             writeln!(output, "{text}").map_err(|e| e.to_string())?;
+            output.finish_row().map_err(|e| e.to_string())?;
             emitted += 1;
-            // Show the first result promptly; subsequent output is batched.
-            if emitted == 1 {
-                output.flush().map_err(|e| e.to_string())?;
-            }
             if opts.limit.is_some_and(|limit| emitted >= limit) {
                 limited = true;
                 if !opts.cache_output {
@@ -426,10 +437,11 @@ fn stream_rendered_results(
                 }
             }
         }
+        output.flush_if_due().map_err(|e| e.to_string())?;
     }
     output.flush().map_err(|e| e.to_string())?;
-    if let Some(mut state) = cache_state {
-        let _ = state.cache.flush();
+    if let Some(state) = cache_state {
+        let _ = state.cache.finish();
     }
     Ok(SearchRun {
         lines: Vec::new(),
@@ -444,6 +456,7 @@ pub(crate) fn run_contains_all(
     cache: &mut DirStatsCache,
     colors: &ColorSpec,
 ) -> Result<SearchRun, String> {
+    initialize_search_workers(opts, Some(&spec));
     let scan_status = LiveScanStatus::default();
     let stdout_is_tty = io::stdout().is_terminal();
     let use_style = style_enabled(opts, stdout_is_tty);
@@ -536,7 +549,9 @@ pub(crate) fn run_contains_all(
             }
         }
     }
-    rows.sort_by(|a, b| a.path.cmp(&b.path));
+    if preliminary_path_sort_needed(opts) {
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     let highlight_spec = if opts.highlight_match {
         let highlight_patterns: Vec<(String, bool)> = regexes
             .iter()
@@ -571,6 +586,7 @@ pub(crate) fn run_full(
     cache: &mut DirStatsCache,
     colors: &ColorSpec,
 ) -> Result<SearchRun, String> {
+    initialize_search_workers(opts, None);
     let scan_status = LiveScanStatus::default();
     let stdout_is_tty = io::stdout().is_terminal();
     let use_style = style_enabled(opts, stdout_is_tty);
@@ -662,7 +678,7 @@ pub(crate) fn run_full(
         && !opts.absolute_paths;
     if stream_full {
         let stdout = io::stdout();
-        let mut output = BufWriter::with_capacity(128 * 1024, stdout.lock());
+        let mut output = StreamingWriter::new(128 * 1024, stdout.lock());
         let mut cache_state = if opts.cache_output {
             init_raw_cache_state()
         } else {
@@ -684,7 +700,7 @@ pub(crate) fn run_full(
         };
         let mut emitted = 0usize;
         let mut stopped_by_limit = false;
-        for chunk in rx {
+        while let Some(chunk) = output.next_batch(&rx).map_err(|e| e.to_string())? {
             for item in chunk {
                 if opts.limit.is_some_and(|limit| emitted >= limit) {
                     continue;
@@ -697,15 +713,17 @@ pub(crate) fn run_full(
                     .write_all(display.as_bytes())
                     .and_then(|_| output.write_all(b"\n"))
                     .map_err(|e| e.to_string())?;
+                output.finish_row().map_err(|e| e.to_string())?;
                 emitted += 1;
                 if opts.limit.is_some_and(|limit| emitted >= limit) {
                     timeout_triggered.store(true, Ordering::Relaxed);
                     stopped_by_limit = true;
                 }
             }
+            output.flush_if_due().map_err(|e| e.to_string())?;
         }
-        if let Some(mut state) = cache_state {
-            let _ = state.cache.flush();
+        if let Some(state) = cache_state {
+            let _ = state.cache.finish();
         }
         output.flush().map_err(|e| e.to_string())?;
         return Ok(SearchRun {
@@ -737,7 +755,9 @@ pub(crate) fn run_full(
             }
         });
     }
-    rows.sort_by(|a, b| a.path.cmp(&b.path));
+    if preliminary_path_sort_needed(opts) {
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     let highlight_spec = if opts.highlight_match {
         Some(compile_highlight_spec(&pattern_specs, opts.case_sensitive)?)
     } else {
@@ -760,7 +780,10 @@ pub(crate) fn run_full(
 
 #[cfg(test)]
 mod tests {
-    use super::deferred_walk_channel;
+    use super::{deferred_walk_channel, TimeoutGuard};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn deferred_walk_channel_cannot_fill_before_its_consumer_starts() {
@@ -769,5 +792,50 @@ mod tests {
             sender.try_send(value).unwrap();
         }
         assert_eq!(receiver.len(), 65);
+    }
+
+    #[test]
+    fn no_deadline_creates_no_timer_or_cancellation_channel() {
+        let expired = Arc::new(AtomicBool::new(false));
+        let guard = TimeoutGuard::new(None, expired.clone());
+        assert!(guard.timer.is_none());
+        assert!(!expired.load(Ordering::Relaxed));
+        drop(guard);
+        assert!(!expired.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn zero_deadline_is_expired_before_the_worker_is_scheduled() {
+        let expired = Arc::new(AtomicBool::new(false));
+        let guard = TimeoutGuard::new(Some(Duration::ZERO), expired.clone());
+        assert!(guard.timer.is_none());
+        assert!(expired.load(Ordering::Relaxed));
+        drop(guard);
+    }
+
+    #[test]
+    fn explicit_positive_deadline_expires() {
+        let expired = Arc::new(AtomicBool::new(false));
+        let guard = TimeoutGuard::new(Some(Duration::from_millis(10)), expired.clone());
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !expired.load(Ordering::Relaxed) {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "deadline did not expire"
+            );
+            std::thread::yield_now();
+        }
+        drop(guard);
+    }
+
+    #[test]
+    fn completed_search_cancels_and_joins_its_long_deadline() {
+        for _ in 0..64 {
+            let expired = Arc::new(AtomicBool::new(false));
+            let guard = TimeoutGuard::new(Some(Duration::from_secs(30)), expired.clone());
+            assert!(guard.timer.is_some());
+            drop(guard);
+            assert!(!expired.load(Ordering::Relaxed));
+        }
     }
 }

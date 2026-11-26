@@ -111,10 +111,10 @@ pub(crate) fn watch_state_covers_root(conn: &Connection, root_key: &str) -> Resu
         ) = row.map_err(|e| e.to_string())?;
         let heartbeat_fresh = heartbeat.is_some_and(|value| unix_now().saturating_sub(value) <= 15);
         if heartbeat_fresh
-            && watcher_owner_is_alive(pid, boot_id.as_deref(), starttime)
             && (root == root_key
                 || root == "/"
                 || root_key.starts_with(&format!("{}/", root.trim_end_matches('/'))))
+            && watcher_owner_is_alive(pid, boot_id.as_deref(), starttime)
         {
             return Ok(true);
         }
@@ -281,7 +281,9 @@ fn effective_config_json(opts: &Options) -> String {
     format!(
         "{{\"threads\":{},\"timeout_seconds\":{},\"metrics_enabled\":{},\"metrics_ttl_seconds\":{},\"metrics_max_bytes\":{},\"diagnostics_enabled\":{},\"periodic_reconcile_seconds\":{}}}",
         opts.threads_override.max(1),
-        opts.timeout_dur.as_secs(),
+        opts.timeout_dur
+            .map(|timeout| timeout.as_secs().to_string())
+            .unwrap_or_else(|| "null".to_owned()),
         opts.watch_metrics.is_some(),
         opts.watch_metrics_ttl.max(1),
         opts.watch_metrics_max_bytes,
@@ -782,6 +784,16 @@ fn parse_oom_kill_count(content: &str) -> Option<u64> {
 #[allow(clippy::items_after_test_module)]
 mod watch_state_tests {
     use super::*;
+
+    #[test]
+    fn effective_config_distinguishes_unlimited_and_explicit_zero_timeout() {
+        let mut opts = super::super::super::cli::parse_args_from(["needle".to_owned()]).unwrap();
+        assert!(effective_config_json(&opts).contains("\"timeout_seconds\":null,"));
+        opts.timeout_dur = Some(Duration::ZERO);
+        assert!(effective_config_json(&opts).contains("\"timeout_seconds\":0,"));
+        opts.timeout_dur = Some(Duration::from_secs(60));
+        assert!(effective_config_json(&opts).contains("\"timeout_seconds\":60,"));
+    }
 
     fn state_connection(heartbeat: i64) -> Connection {
         let connection = Connection::open_in_memory().unwrap();
@@ -1795,16 +1807,15 @@ fn migrate_legacy_index(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn open_index_db_for_search() -> Result<Connection, String> {
-    let needs_migration = match open_index_db_readonly() {
-        Ok(conn) => conn
+    if let Ok(conn) = open_index_db_readonly() {
+        if conn
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
-            .map(|version| version < INDEX_SCHEMA_VERSION)
-            .unwrap_or(true),
-        Err(_) => true,
-    };
-    if needs_migration {
-        let _ = initialize_index_db()?;
+            .is_ok_and(|version| version >= INDEX_SCHEMA_VERSION)
+        {
+            return Ok(conn);
+        }
     }
+    initialize_index_db()?;
     open_index_db_readonly()
 }
 

@@ -7,11 +7,10 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 fn base_opts() -> Options {
     Options {
-        timeout_dur: Duration::from_secs(6),
+        timeout_dur: None,
         timeout_explicit: false,
         force_pattern_mode: false,
         long_format: false,
@@ -236,6 +235,249 @@ fn recent_refresh_keeps_media_serial_by_default() {
 fn manifest_optional_i64_round_trip() {
     for value in [None, Some(0), Some(42), Some(i64::MAX)] {
         assert_eq!(decode_optional_i64(encode_optional_i64(value)), value);
+    }
+}
+
+#[test]
+fn packed_metadata_distinguishes_every_presence_mask_and_integer_boundary() {
+    let values = [i64::MIN, i64::MAX, -1, 0, 42, 7, 1];
+    for mask in 0u8..128 {
+        let expected =
+            std::array::from_fn(|index| (mask & (1 << index) != 0).then_some(values[index]));
+        let packed = IndexMetadata::new(expected);
+        assert_eq!(packed.present, mask);
+        for (index, value) in expected.into_iter().enumerate() {
+            assert_eq!(packed.get(index), value);
+        }
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<IndexMetadata>(), 64);
+        assert_eq!(std::mem::size_of::<ScannedIndexEntry>(), 96);
+        assert_eq!(std::mem::size_of::<ExistingIndexEntry<'_>>(), 112);
+    }
+}
+
+#[test]
+fn manifest_v5_preserves_min_integer_and_legacy_v4_remains_readable() {
+    fn parse_fixture(bytes: &[u8]) -> Vec<ExistingIndexEntry<'static>> {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(bytes).unwrap();
+        let mmap = unsafe { memmap2::Mmap::map(file.as_file()).unwrap() };
+        parse_index_manifest(&mmap, "/r", "fingerprint")
+            .unwrap()
+            .into_iter()
+            .map(|entry| ExistingIndexEntry {
+                path: Cow::Owned(entry.path.into_owned()),
+                dir_id: entry.dir_id,
+                name_id: entry.name_id,
+                kind: entry.kind,
+                metadata: entry.metadata,
+            })
+            .collect()
+    }
+    let mut header = Vec::new();
+    header.extend_from_slice(INDEX_MANIFEST_MAGIC);
+    write_len_prefixed(&mut header, "/r").unwrap();
+    write_len_prefixed(&mut header, "fingerprint").unwrap();
+    header.extend_from_slice(&1u64.to_le_bytes());
+    let metadata = IndexMetadata::new([
+        Some(i64::MIN),
+        None,
+        Some(0),
+        Some(i64::MAX),
+        None,
+        Some(4),
+        Some(1),
+    ]);
+    let entry = PendingIndexEntry {
+        dir_id: 1,
+        name_id: 2,
+        kind: 0,
+        metadata,
+    };
+    let mut bytes = header.clone();
+    write_index_manifest_record(&mut bytes, &entry, "/r/a").unwrap();
+    assert_eq!(parse_fixture(&bytes)[0].metadata, metadata);
+    // The v4 record is independently laid out and uses its historical MIN sentinel.
+    header[..8].copy_from_slice(b"UNRMNF04");
+    header.extend_from_slice(&1i64.to_le_bytes());
+    header.extend_from_slice(&2i64.to_le_bytes());
+    header.push(0);
+    for value in [i64::MIN, 9, 0, 42, i64::MIN, 4, 1] {
+        header.extend_from_slice(&value.to_le_bytes());
+    }
+    write_len_prefixed(&mut header, "/r/a").unwrap();
+    let legacy = parse_fixture(&header);
+    assert_eq!(
+        legacy[0].metadata,
+        IndexMetadata::new([None, Some(9), Some(0), Some(42), None, Some(4), Some(1)])
+    );
+}
+
+#[test]
+fn preliminary_sort_is_retained_for_raw_cache_counts_and_default_order() {
+    let mut opts = base_opts();
+    assert!(presentation::preliminary_path_sort_needed(&opts));
+    for field in [SortField::Name, SortField::Size, SortField::Date] {
+        opts.sort_field = Some(field);
+        assert!(!presentation::preliminary_path_sort_needed(&opts));
+        opts.cache_output = true;
+        assert!(presentation::preliminary_path_sort_needed(&opts));
+        opts.cache_output = false;
+        opts.counts = true;
+        assert!(presentation::preliminary_path_sort_needed(&opts));
+        opts.counts = false;
+    }
+}
+
+#[test]
+fn explicit_sort_top_k_and_reverse_keep_the_same_output_without_preliminary_sort() {
+    for (field, order, expected) in [
+        (SortField::Name, SortOrder::Asc, ["/r/A", "/r/a"]),
+        (SortField::Name, SortOrder::Desc, ["/r/c", "/r/B"]),
+        (SortField::Size, SortOrder::Asc, ["/r/a", "/r/A"]),
+        (SortField::Size, SortOrder::Desc, ["/r/B", "/r/A"]),
+        (SortField::Date, SortOrder::Asc, ["/r/A", "/r/B"]),
+        (SortField::Date, SortOrder::Desc, ["/r/a", "/r/B"]),
+    ] {
+        for reverse in [false, true] {
+            let mut opts = base_opts();
+            opts.sort_field = Some(field);
+            opts.sort_order = Some(order);
+            opts.limit = Some(2);
+            opts.reverse = reverse;
+            let items = [
+                ("/r/B", 9, 2),
+                ("/r/a", 3, 3),
+                ("/r/A", 7, 1),
+                ("/r/c", 7, 2),
+            ]
+            .into_iter()
+            .map(|(path, size, activity)| SearchResult {
+                path: path.into(),
+                path_encoded: false,
+                is_dir: false,
+                is_symlink: false,
+                metadata: None,
+                indexed_activity_nanos: Some(activity),
+                indexed_size: Some(size),
+            })
+            .collect();
+            let lines = presentation::final_transform(
+                items,
+                &opts,
+                false,
+                false,
+                &presentation::default_color_spec(),
+                &mut DirStatsCache::default(),
+                None,
+            );
+            let mut expected = expected.map(str::to_owned).to_vec();
+            if reverse {
+                expected.reverse();
+            }
+            assert_eq!(lines, expected, "{field:?} {order:?}, reverse={reverse}");
+        }
+    }
+}
+
+#[cfg(feature = "watcher")]
+#[test]
+fn recent_cursor_handles_rejected_candidates_once_and_preserves_activity_ties() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = tempfile::tempdir().unwrap();
+    let root_key = fsx::encode_lossless_path(root.path());
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE dirs(id INTEGER PRIMARY KEY,path TEXT UNIQUE);
+        CREATE TABLE strings(id INTEGER PRIMARY KEY,value TEXT UNIQUE);
+        CREATE TABLE entries(id INTEGER PRIMARY KEY,dir_id INTEGER,name_id INTEGER,kind INTEGER,activity INTEGER,size INTEGER);
+        CREATE TABLE index_meta(key TEXT PRIMARY KEY,value TEXT);
+        CREATE INDEX idx_entries_dir ON entries(dir_id);
+        CREATE INDEX idx_entries_dir_kind_activity ON entries(dir_id,kind,activity DESC);
+        CREATE INDEX idx_entries_kind_activity ON entries(kind,activity DESC);").unwrap();
+    conn.execute("INSERT INTO dirs VALUES(1,?1)", [&root_key])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO dirs VALUES(2,?1)",
+        [format!("{root_key}/.hidden")],
+    )
+    .unwrap();
+    for (id, name) in [(1, "z-wanted"), (2, "a-wanted"), (3, "m-wanted")] {
+        conn.execute(
+            "INSERT INTO strings VALUES(?1,?2)",
+            rusqlite::params![id, name],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO entries VALUES(?1,1,?1,0,10,1)", [id])
+            .unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO strings VALUES(4,'hidden-wanted'); INSERT INTO entries VALUES(4,2,4,0,999,1)",
+    )
+    .unwrap();
+    for id in 5..1029 {
+        conn.execute(
+            "INSERT INTO strings VALUES(?1,?2)",
+            rusqlite::params![id, format!("reject-{id}")],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO entries VALUES(?1,1,?1,0,99,1)", [id])
+            .unwrap();
+    }
+    unsafe extern "C" fn count_query(
+        mask: u32,
+        context: *mut std::ffi::c_void,
+        statement: *mut std::ffi::c_void,
+        _: *mut std::ffi::c_void,
+    ) -> i32 {
+        if mask == rusqlite::ffi::SQLITE_TRACE_STMT as u32 {
+            // sqlite3_sql and the context are valid for this synchronous callback.
+            let sql = unsafe { rusqlite::ffi::sqlite3_sql(statement.cast()) };
+            if !sql.is_null()
+                && unsafe { std::ffi::CStr::from_ptr(sql) }
+                    .to_bytes()
+                    .starts_with(b"SELECT d.path, s.value, e.activity")
+            {
+                unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        0
+    }
+    let mut opts = base_opts();
+    opts.recent_limit = Some(2);
+    opts.force_file = true;
+    opts.regex_mode = true;
+    opts.positional = vec!["wanted$".into(), root_key.clone()];
+    for (order, names) in [
+        (SortOrder::Desc, ["z-wanted", "a-wanted"]),
+        (SortOrder::Asc, ["m-wanted", "a-wanted"]),
+    ] {
+        opts.sort_order = Some(order);
+        let calls = AtomicUsize::new(0);
+        unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(
+                conn.handle(),
+                rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                Some(count_query),
+                (&calls as *const AtomicUsize).cast_mut().cast(),
+            );
+        }
+        let mut actual = Vec::new();
+        query_recent_rows(&opts, &conn, |row| {
+            actual.push(row.path);
+            Ok(())
+        })
+        .unwrap();
+        unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+        }
+        assert_eq!(actual, names.map(|name| format!("{root_key}/{name}")));
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "one ordered cursor must survive rejected candidates"
+        );
     }
 }
 
