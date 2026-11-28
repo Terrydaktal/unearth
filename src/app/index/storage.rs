@@ -662,6 +662,7 @@ fn watch_tasks_json(conn: &Connection, root: &str) -> String {
 }
 
 fn cache_identity_json(root: &str, generation: i64) -> String {
+    let build = crate::app_build_info(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let database = index_db_path()
         .map(|path| diagnostic_path(&path.to_string_lossy()))
         .unwrap_or_default();
@@ -670,8 +671,8 @@ fn cache_identity_json(root: &str, generation: i64) -> String {
         generation,
         diagnostic_path(root),
         json_escape(&database),
-        option_env!("FSX_GIT_SHA").unwrap_or("unknown"),
-        option_env!("FSX_PROFILE").unwrap_or("unknown"),
+        build.git_sha,
+        build.profile,
     )
 }
 

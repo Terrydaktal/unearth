@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-WORKSPACE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-TOOL_ROOT="${WORKSPACE_ROOT}/tools/unearth"
-F_BIN="${F_BIN:-${WORKSPACE_ROOT}/target/release/unearth}"
+TOOL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 F_TIMEOUT="${F_TIMEOUT:-20}"
 
-if [[ ! -x "$F_BIN" || "${TOOL_ROOT}/Cargo.toml" -nt "$F_BIN" || "${WORKSPACE_ROOT}/Cargo.toml" -nt "$F_BIN" ]] || find "${TOOL_ROOT}/src" "${WORKSPACE_ROOT}/crates/fsx/src" -type f -newer "$F_BIN" -print -quit | grep -q .; then
-	cargo build --release --quiet --manifest-path "${WORKSPACE_ROOT}/Cargo.toml" -p unearth
+if [[ -z "${F_BIN:-}" ]]; then
+	cargo build --locked --release --quiet --manifest-path "$TOOL_ROOT/Cargo.toml" --target-dir "$TOOL_ROOT/target" --bin unearth
+	F_BIN="$TOOL_ROOT/target/release/unearth"
 fi
-
-F="$F_BIN"
+F="$(realpath -e -- "$F_BIN")"
+[[ -x "$F" ]] || exit 2
 
 assert_eq() {
 	local name="$1"
@@ -84,7 +83,10 @@ list_parent_dirs() {
 	"$F" --timeout "$F_TIMEOUT" "$@" 2>/dev/null | xargs -r -n1 dirname | sort -u
 }
 
-TMP_BASE="/tmp/unearth_help_matrix_${RANDOM}_$$"
+TMP_BASE=$(mktemp -d /tmp/unearth-help.XXXXXXXX)
+unset FSX_INDEX_DB
+export XDG_CACHE_HOME="$TMP_BASE/cache"
+export XDG_STATE_HOME="$TMP_BASE/state"
 FILE_ROOT="${TMP_BASE}/file_root"
 DIR_ROOT="${TMP_BASE}/dir_root"
 SD_BASE="${TMP_BASE}/search_dir_root"
@@ -389,12 +391,11 @@ if ! "$F" / "$NONREC_ROOT" >/dev/null 2>&1; then
 fi
 
 # CACHE-RAW MATRIX
-CACHE_USER="unearth_cache_test_${RANDOM}_$$"
+CACHE_ROOT=$(mktemp -d /tmp/fzf-history-unearth_test_XXXXXXXX)
+CACHE_USER="${CACHE_ROOT#/tmp/fzf-history-}"
 CACHE_FISH_PID="424242"
 XDG_RUNTIME_TEST="${TMP_BASE}/runtime"
-CACHE_ROOT="/tmp/fzf-history-${CACHE_USER}"
 /usr/bin/mkdir -p -- "$XDG_RUNTIME_TEST"
-/usr/bin/rm -rf -- "$CACHE_ROOT"
 cache_raw_out="$(USER="$CACHE_USER" fish_pid="$CACHE_FISH_PID" XDG_RUNTIME_DIR="$XDG_RUNTIME_TEST" "$F" --timeout "$F_TIMEOUT" --cache-raw abc -f "$FILE_ROOT" 2>/dev/null | sed "s#^${FILE_ROOT}/##" | sort)"
 assert_eq "cache-raw output unchanged" "$cache_raw_out" "$want_contains"
 cache_raw_dirs_file="${CACHE_ROOT}/universal-last-dirs-${CACHE_FISH_PID}"
@@ -408,7 +409,8 @@ cache_raw_saved_dirs="$(sort "$cache_raw_dirs_file")"
 want_cache_raw_dirs=$(printf '%s\n' "${DIR_ROOT}/" "${DIR_ROOT}/abc/" "${DIR_ROOT}/abcx/" "${DIR_ROOT}/xabc/" "${DIR_ROOT}/xabcx/" | sort)
 assert_eq "cache-raw writes dirs cache (matches + parent)" "$cache_raw_saved_dirs" "$want_cache_raw_dirs"
 assert_eq "cache-raw files cache empty for dir search" "$(cat "$cache_raw_files_file")" ""
-/usr/bin/rm -rf -- "$CACHE_ROOT"
+/usr/bin/rm -- "$cache_raw_dirs_file" "$cache_raw_files_file"
+/usr/bin/rmdir -- "$CACHE_ROOT"
 cache_legacy_err="$("$F" --timeout "$F_TIMEOUT" --cache abc "$FILE_ROOT" 2>&1 >/dev/null || true)"
 assert_contains "legacy cache flag errors" "$cache_legacy_err" "--cache was renamed to --cache-raw"
 

@@ -1,0 +1,26 @@
+name: Unearth verification
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Indexed client, daemon and compatibility entry point
+        run: |
+          cargo test --locked --all-features
+          cargo build --locked --release --features watcher --bins
+          python3 tests/artifact_identity.py target/release
+          UNEARTH_BIN="$PWD/target/release/unearth" FSXD_BIN="$PWD/target/release/fsxd" bash tests/live_watcher.sh
+      - name: SQLite-free live client
+        run: |
+          cargo test --locked --no-default-features
+          deps="$(cargo tree --locked --no-default-features --edges normal,build)"
+          if grep -E '(rusqlite|libsqlite3-sys) v' <<< "$deps"; then exit 1; fi
+          bash tests/live_no_index.sh

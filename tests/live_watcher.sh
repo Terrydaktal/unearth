@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-WORKSPACE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-CLIENT_BIN="${UNEARTH_BIN:-${WORKSPACE_ROOT}/target/debug/unearth}"
-DAEMON_BIN="${FSXD_BIN:-${UNEARTHD_BIN:-${WORKSPACE_ROOT}/target/debug/fsxd}}"
+TOOL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CLIENT_BIN="${UNEARTH_BIN:-${TOOL_ROOT}/target/debug/unearth}"
+DAEMON_BIN="${FSXD_BIN:-${UNEARTHD_BIN:-${TOOL_ROOT}/target/debug/fsxd}}"
 POLL_ATTEMPTS="${UNEARTH_LIVE_POLL_ATTEMPTS:-400}"
 STRESS_COUNT="${UNEARTH_LIVE_STRESS_COUNT:-1000}"
 FLOOD_COUNT="${UNEARTH_LIVE_OVERFLOW_COUNT:-0}"
@@ -18,9 +18,11 @@ if [[ ! "$POLL_ATTEMPTS" =~ ^[0-9]+$ || ! "$STRESS_COUNT" =~ ^[0-9]+$ || ! "$FLO
 	exit 2
 fi
 
-if [[ ! -x "$CLIENT_BIN" || ! -x "$DAEMON_BIN" ]]; then
-	cargo build --quiet --manifest-path "${WORKSPACE_ROOT}/Cargo.toml" --bin unearth --bin fsxd
+if [[ -z "${UNEARTH_BIN:-}" || (-z "${FSXD_BIN:-}" && -z "${UNEARTHD_BIN:-}") ]]; then
+	cargo build --locked --quiet --manifest-path "$TOOL_ROOT/Cargo.toml" --target-dir "$TOOL_ROOT/target" --features watcher --bin unearth --bin fsxd
 fi
+[[ -x "$CLIENT_BIN" && -x "$DAEMON_BIN" ]] || exit 2
+unset FSX_INDEX_DB
 
 TEST_BASE="$(mktemp -d "${TMPDIR:-/tmp}/unearth-live-test.XXXXXX")"
 TEST_ROOT="${TEST_BASE}/root"
@@ -31,6 +33,7 @@ RUN_ID="${RANDOM}_$$"
 FLOOD_TREE="${TEST_ROOT}/event-flood-${RUN_ID}"
 DAEMON_PID=""
 CANCEL_PID=""
+export XDG_STATE_HOME="$TEST_BASE/state"
 
 cleanup() {
 	if [[ -n "$DAEMON_PID" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
@@ -254,6 +257,7 @@ wait "$DAEMON_PID" 2>/dev/null || true
 DAEMON_PID=""
 "$DAEMON_BIN" --threads 2 "$TEST_ROOT" >"$LOG_FILE" 2>&1 &
 DAEMON_PID=$!
+restarted=0
 for _ in $(seq 1 "$POLL_ATTEMPTS"); do
 	if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
 		cat "$LOG_FILE" >&2
@@ -261,10 +265,16 @@ for _ in $(seq 1 "$POLL_ATTEMPTS"); do
 	fi
 	status_json="$($CLIENT_BIN --watch-status-json 2>/dev/null || true)"
 	if printf '%s\n' "$status_json" | python3 -c 'import json, sys; p=json.load(sys.stdin); w=p.get("watchers", []); assert w and w[0]["status"] == "running"; assert len(w[0]["config_history"]) >= 2; assert w[0]["config_history"][-1]["effective"]["threads"] == 2' 2>/dev/null; then
+		restarted=1
 		break
 	fi
 	sleep 0.05
 done
+
+if [[ "$restarted" != 1 ]]; then
+	echo "watcher restart did not publish the changed configuration before the deadline" >&2
+	exit 1
+fi
 
 if [[ ! -s "$METRICS_FILE" ]] || ! grep -Fq $'timestamp_ms\telapsed_ms\tpid' "$METRICS_FILE" ||
 	! grep -Fq $'queue_high_water\tbatch_high_water\tcache_high_water' "$METRICS_FILE"; then

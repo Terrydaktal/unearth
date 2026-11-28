@@ -901,7 +901,7 @@ fn apply_snapshot_refresh_timeout(opts: &mut Options) {
 
 pub(crate) fn cli_main() -> ExitCode {
     if env::args_os().skip(1).any(|arg| arg == "--build-info") {
-        fsx::build_info::print_json(fsx::build_info::current(
+        fsx::build_info::print_json(crate::app_build_info(
             env!("CARGO_PKG_NAME"),
             env!("CARGO_PKG_VERSION"),
         ));
@@ -1383,7 +1383,7 @@ pub(crate) fn fsxd_main(package: &'static str, version: &'static str) -> ExitCod
         return ExitCode::SUCCESS;
     }
     if raw_args.iter().any(|arg| arg == OsStr::new("--build-info")) {
-        fsx::build_info::print_json(fsx::build_info::current(package, version));
+        fsx::build_info::print_json(crate::app_build_info(package, version));
         return ExitCode::SUCCESS;
     }
     let mut arguments = Vec::with_capacity(raw_args.len() + 1);

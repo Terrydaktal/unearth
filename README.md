@@ -5,17 +5,19 @@
 Build:
 
 ```bash
-cargo build --release -p unearth
-cargo build --release -p unearth --no-default-features # SQLite-free live client
-cargo build --release -p fsxd
-cargo build --release -p unearth --features watcher --bin unearthd
+cargo build --locked --release --bin unearth
+cargo build --locked --release --features watcher --bin fsxd --bin unearthd
+cargo build --locked --release --no-default-features --bin unearth --target-dir target/live-only
 ```
 
 The default release build produces the indexed short-lived `unearth` client without watcher-only
 code. The `index` feature is optional; `--no-default-features` produces a genuinely SQLite-free
 live client. The `jemalloc` feature is also optional for Android builds without an NDK C compiler.
 Build `fsxd` with the `watcher` feature when installing the live index service.
-`unearthd` remains an equivalent compatibility binary.
+`unearthd` remains a compatibility entry point. Cargo fetches the shared
+[fsx-core](https://github.com/Terrydaktal/fsx-core) crate at the exact Git
+revision pinned in `Cargo.toml` and `Cargo.lock`. No parent workspace,
+sibling checkout, or machine-specific Git configuration is needed.
 
 ## Source structure
 
@@ -35,6 +37,12 @@ Build `fsxd` with the `watcher` feature when installing the live index service.
 - `src/app/index/snapshot.rs`: the legacy per-query snapshot cache compatibility layer.
 - `src/app/watcher.rs`: the feature-gated fanotify/inotify event state machine and metrics.
 - `tests/live_watcher.sh`: temporary-tree integration and event-flood test for live updates.
+- `tests/live_no_index.sh`: verifies the SQLite-free release client searches a
+  private tree without creating cache files or accepting index requests.
+- `tests/artifact_identity.py target/release`: checks each built executable's
+  JSON identity against this repository's HEAD and package version.
+- `tests/help_matrix.sh`: exercises command behavior, including global directory
+  discovery; run this matrix in a disposable filesystem namespace or VM.
 
 The default client does not compile the watcher subsystem. `fsxd` is built with the
 `watcher` feature and owns the shared fsx live index.
@@ -213,18 +221,18 @@ or sidecar rebuild can publish a matching snapshot atomically.
 Run from this repo:
 
 ```bash
-../../target/release/unearth --help
-../../target/release/fsxd --help
-../../target/release/unearthd --help
-../../target/release/fsxd --build-info
+target/release/unearth --help
+target/release/fsxd --help
+target/release/unearthd --help
+target/release/fsxd --build-info
 ```
 
 Install to your PATH:
 
 ```bash
-ln -sfn "$PWD/../../target/release/unearth" ~/.local/bin/unearth
-ln -sfn "$PWD/../../target/release/fsxd" ~/.local/bin/fsxd
-ln -sfn "$PWD/../../target/release/unearthd" ~/.local/bin/unearthd
+ln -sfn "$PWD/target/release/unearth" ~/.local/bin/unearth
+ln -sfn "$PWD/target/release/fsxd" ~/.local/bin/fsxd
+ln -sfn "$PWD/target/release/unearthd" ~/.local/bin/unearthd
 ```
 
 Install the optional user service to start the home watcher with the user session:

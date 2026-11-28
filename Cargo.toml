@@ -3,6 +3,9 @@ name = "unearth"
 license = "MIT"
 version = "0.9.6"
 edition = "2021"
+resolver = "3"
+description = "Live and indexed filesystem search, with the optional fsxd watcher"
+default-run = "unearth"
 
 [features]
 default = ["index", "jemalloc"]
@@ -15,12 +18,17 @@ name = "unearth"
 path = "src/bin/unearth.rs"
 
 [[bin]]
+name = "fsxd"
+path = "src/bin/fsxd.rs"
+required-features = ["watcher"]
+
+[[bin]]
 name = "unearthd"
 path = "src/bin/unearthd.rs"
 required-features = ["watcher"]
 
 [dependencies]
-fsx = { workspace = true, features = ["colors", "ignore", "terminal", "ntfs"] }
+fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "947de5532837bda503e815e3a43cc5010b08d53e", features = ["colors", "ignore", "terminal", "ntfs"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 regex = "1"
 rayon = "1"
@@ -35,3 +43,26 @@ libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+incremental = false
+debug = 0
+debug-assertions = false
+overflow-checks = true
+
+[profile.diagnostic]
+inherits = "release"
+debug = 2
+strip = "none"
+lto = "thin"
+codegen-units = 16
+
+[profile.release-symbols]
+inherits = "release"
+debug = 2
+strip = "none"

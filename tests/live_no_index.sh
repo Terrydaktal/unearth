@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-WORKSPACE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+TOOL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_BASE="$(mktemp -d "${TMPDIR:-/tmp}/unearth-no-index.XXXXXX")"
 trap 'rm -rf -- "$TEST_BASE"' EXIT
 
 ROOT="$TEST_BASE/root"
 CACHE="$TEST_BASE/cache"
-TARGET_DIR="$TEST_BASE/target"
 mkdir -p "$ROOT/nested" "$CACHE"
 printf 'needle\n' >"$ROOT/nested/needle.txt"
 
-cargo build --quiet --release --manifest-path "$WORKSPACE_ROOT/Cargo.toml" \
-	--target-dir "$TARGET_DIR" -p unearth --no-default-features
-BIN="$TARGET_DIR/release/unearth"
+if [[ -z "${UNEARTH_LIVE_BIN:-}" ]]; then
+	cargo build --locked --quiet --release --manifest-path "$TOOL_ROOT/Cargo.toml" \
+		--target-dir "$TOOL_ROOT/target/live-only" --bin unearth --no-default-features
+	BIN="$TOOL_ROOT/target/live-only/release/unearth"
+else
+	BIN="$(realpath -e -- "$UNEARTH_LIVE_BIN")"
+fi
+unset FSX_INDEX_DB
 
 output=$(XDG_CACHE_HOME="$CACHE" "$BIN" --live -F needle "$ROOT")
 if [[ "$output" != *"$ROOT/nested/needle.txt"* ]]; then
@@ -28,6 +32,11 @@ fi
 
 if "$BIN" --no-index --index needle "$ROOT" >/dev/null 2>&1; then
 	echo "conflicting --no-index/--index options were accepted" >&2
+	exit 1
+fi
+
+if XDG_CACHE_HOME="$CACHE" "$BIN" --index needle "$ROOT" >/dev/null 2>&1; then
+	echo "live-only artifact unexpectedly accepted an indexed query" >&2
 	exit 1
 fi
 
