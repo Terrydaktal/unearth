@@ -10,6 +10,8 @@ mod filesystem;
 mod index;
 mod model;
 mod patterns;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod plain;
 mod presentation;
 mod scan_status;
 mod search;

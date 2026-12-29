@@ -15,9 +15,10 @@ code. The `index` feature is optional; `--no-default-features` produces a genuin
 live client. The `jemalloc` feature is also optional for Android builds without an NDK C compiler.
 Build `fsxd` with the `watcher` feature when installing the live index service.
 `unearthd` remains a compatibility entry point. Cargo fetches the shared
-[fsx-core](https://github.com/Terrydaktal/fsx-core) crate at the exact Git
-revision pinned in `Cargo.toml` and `Cargo.lock`. No parent workspace,
-sibling checkout, or machine-specific Git configuration is needed.
+[fsx-core](https://github.com/Terrydaktal/fsx-core) library and the Linux/Android
+[fsx-dir](https://github.com/Terrydaktal/find2fd/tree/main/rust/fsx-dir) directory reader
+at the Git revisions pinned in `Cargo.toml` and `Cargo.lock`. No sibling checkout
+or installed find2fd executable is required.
 
 ## Source structure
 

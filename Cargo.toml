@@ -28,7 +28,7 @@ path = "src/bin/unearthd.rs"
 required-features = ["watcher"]
 
 [dependencies]
-fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "947de5532837bda503e815e3a43cc5010b08d53e", features = ["colors", "ignore", "terminal", "ntfs"] }
+fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "cb2384fa1724ad414556d12297dcf2eb607ac515", features = ["colors", "ignore", "terminal", "ntfs", "scan"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 regex = "1"
 rayon = "1"
@@ -40,6 +40,9 @@ ntfs = "0.4.0"
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 memmap2 = "0.9"
 libc = { version = "0.2", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+fsx-dir = { version = "0.1.0", git = "https://github.com/Terrydaktal/find2fd.git", rev = "ced9a296c6a5fdb9d9c88d4ade6f557773c72b6c" }
 
 [dev-dependencies]
 tempfile = "3"

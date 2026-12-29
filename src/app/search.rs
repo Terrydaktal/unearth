@@ -74,7 +74,6 @@ pub(crate) fn run_standard(
     cache: &mut DirStatsCache,
     colors: &ColorSpec,
 ) -> Result<SearchRun, String> {
-    initialize_search_workers(opts, None);
     let scan_status = LiveScanStatus::default();
     let stdout_is_tty = io::stdout().is_terminal();
     let use_style = style_enabled(opts, stdout_is_tty);
@@ -92,6 +91,20 @@ pub(crate) fn run_standard(
         .build()
         .map_err(|e| format!("Invalid regex: {}", e))?;
     let is_catch_all = name.regex == ".*" || name.regex == "^.*$";
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if super::plain::eligible(opts, use_style) {
+        let root = match opts.positional.get(1) {
+            None => Some(PathBuf::from(".")),
+            Some(raw) => match parse_search_dir(raw, opts.regex_mode, opts.force_pattern_mode) {
+                SearchDirMode::Path(p) => Some(PathBuf::from(p)),
+                SearchDirMode::Pattern(_) => None,
+            },
+        };
+        if let Some(root) = root {
+            return super::plain::search(opts, root, &re, type_flag, false);
+        }
+    }
+    initialize_search_workers(opts, None);
     let timeout_triggered = Arc::new(AtomicBool::new(false));
     let _timeout_guard = TimeoutGuard::new(opts.timeout_dur, timeout_triggered.clone());
 
@@ -456,7 +469,6 @@ pub(crate) fn run_contains_all(
     cache: &mut DirStatsCache,
     colors: &ColorSpec,
 ) -> Result<SearchRun, String> {
-    initialize_search_workers(opts, Some(&spec));
     let scan_status = LiveScanStatus::default();
     let stdout_is_tty = io::stdout().is_terminal();
     let use_style = style_enabled(opts, stdout_is_tty);
@@ -499,6 +511,15 @@ pub(crate) fn run_contains_all(
                 .map_err(|e| format!("Invalid regex: {}", e))
         })
         .collect::<Result<_, _>>()?;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if compiled_regexes.len() == 1
+        && super::plain::eligible(opts, use_style)
+        && spec.root.symlink_metadata().is_ok_and(|m| m.is_dir())
+    {
+        return super::plain::search(opts, spec.root, &compiled_regexes[0], type_flag, true);
+    }
+    initialize_search_workers(opts, Some(&spec));
     let first_re = compiled_regexes[0].clone();
     let is_catch_all = regexes[0] == ".*" || regexes[0] == "^.*$";
     let needs_metadata = opts.long_format
