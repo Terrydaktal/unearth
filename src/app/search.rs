@@ -104,7 +104,7 @@ pub(crate) fn run_standard(
             return super::plain::search(opts, root, &re, type_flag, false);
         }
     }
-    initialize_search_workers(opts, None);
+    let root_serial = initialize_search_workers(opts, None);
     let timeout_triggered = Arc::new(AtomicBool::new(false));
     let _timeout_guard = TimeoutGuard::new(opts.timeout_dur, timeout_triggered.clone());
 
@@ -126,7 +126,8 @@ pub(crate) fn run_standard(
                     opts_clone.follow_links,
                     type_flag,
                     false,
-                    false,
+                    root_serial,
+                    opts_clone.threads_explicit,
                     &timeout_fast,
                     &scan_status_walk,
                 )
@@ -145,24 +146,22 @@ pub(crate) fn run_standard(
             };
             let scan_status_walk = scan_status.clone();
             rayon::spawn(move || match sd {
-                SearchDirMode::Path(p) => {
-                    let root_serial = root_prefers_single_thread(Path::new(&p));
-                    walk_fast(
-                        PathBuf::from(p),
-                        &re,
-                        is_catch_all,
-                        &tx,
-                        opts_clone.visible_only,
-                        opts_clone.respect_ignore,
-                        opts_clone.no_recurse,
-                        opts_clone.follow_links,
-                        type_flag,
-                        false,
-                        root_serial,
-                        &timeout_fast,
-                        &scan_status_walk,
-                    )
-                }
+                SearchDirMode::Path(p) => walk_fast(
+                    PathBuf::from(p),
+                    &re,
+                    is_catch_all,
+                    &tx,
+                    opts_clone.visible_only,
+                    opts_clone.respect_ignore,
+                    opts_clone.no_recurse,
+                    opts_clone.follow_links,
+                    type_flag,
+                    false,
+                    root_serial,
+                    opts_clone.threads_explicit,
+                    &timeout_fast,
+                    &scan_status_walk,
+                ),
                 SearchDirMode::Pattern(_) => {
                     let mut roots = Vec::new();
                     let (rtx, rrx) = deferred_walk_channel::<Vec<PathInfo>>();
@@ -180,7 +179,8 @@ pub(crate) fn run_standard(
                         opts_clone.follow_links,
                         Some(TypeFlag::Dir),
                         false,
-                        false,
+                        root_serial,
+                        opts_clone.threads_explicit,
                         &timeout_fast,
                         &scan_status_walk,
                     );
@@ -191,7 +191,8 @@ pub(crate) fn run_standard(
                         }
                     }
                     roots.into_par_iter().for_each_with(tx.clone(), |tx_c, d| {
-                        let next_serial = root_prefers_single_thread(&d);
+                        let next_serial = root_serial
+                            || (!opts_clone.threads_explicit && root_prefers_single_thread(&d));
                         walk_fast(
                             d,
                             &re,
@@ -204,6 +205,7 @@ pub(crate) fn run_standard(
                             type_flag,
                             false,
                             next_serial,
+                            opts_clone.threads_explicit,
                             &timeout_fast,
                             &scan_status_walk,
                         );
@@ -286,7 +288,7 @@ pub(crate) fn run_standard(
                 false,
                 false,
                 needs_metadata,
-                false,
+                root_serial,
                 &timeout_walk,
                 &scan_status_walk,
             )
@@ -298,7 +300,6 @@ pub(crate) fn run_standard(
                 let timeout_walk = timeout_triggered.clone();
                 let scan_status_walk = scan_status.clone();
                 rayon::spawn(move || {
-                    let root_serial = root_prefers_single_thread(Path::new(&p));
                     walk_rayon_worker(
                         PathBuf::from(p),
                         &re,
@@ -335,7 +336,7 @@ pub(crate) fn run_standard(
                         false,
                         false,
                         false,
-                        false,
+                        root_serial,
                         &timeout_walk,
                         &scan_status_walk,
                     );
@@ -346,7 +347,8 @@ pub(crate) fn run_standard(
                         }
                     }
                     roots.into_par_iter().for_each_with(tx.clone(), |tx_c, d| {
-                        let next_serial = root_prefers_single_thread(&d);
+                        let next_serial = root_serial
+                            || (!opts_clone.threads_explicit && root_prefers_single_thread(&d));
                         walk_rayon_worker(
                             d,
                             &re,
@@ -519,7 +521,7 @@ pub(crate) fn run_contains_all(
     {
         return super::plain::search(opts, spec.root, &compiled_regexes[0], type_flag, true);
     }
-    initialize_search_workers(opts, Some(&spec));
+    let root_serial = initialize_search_workers(opts, Some(&spec));
     let first_re = compiled_regexes[0].clone();
     let is_catch_all = regexes[0] == ".*" || regexes[0] == "^.*$";
     let needs_metadata = opts.long_format
@@ -530,7 +532,6 @@ pub(crate) fn run_contains_all(
     let (tx, rx) = bounded::<Vec<SearchResult>>(64);
     let opts_clone = opts.clone();
     let root = spec.root.clone();
-    let root_serial = root_prefers_single_thread(&root);
     let timeout_walk = timeout_triggered.clone();
     let scan_status_walk = scan_status.clone();
     rayon::spawn(move || {
@@ -607,7 +608,7 @@ pub(crate) fn run_full(
     cache: &mut DirStatsCache,
     colors: &ColorSpec,
 ) -> Result<SearchRun, String> {
-    initialize_search_workers(opts, None);
+    let root_serial = initialize_search_workers(opts, None);
     let scan_status = LiveScanStatus::default();
     let stdout_is_tty = io::stdout().is_terminal();
     let use_style = style_enabled(opts, stdout_is_tty);
@@ -661,7 +662,6 @@ pub(crate) fn run_full(
     let is_catch_all = pattern_specs[0].0 == ".*" || pattern_specs[0].0 == "^.*$";
     let first_full_path_match = pattern_specs[0].1;
     let prune_matched_dir_subtrees = false;
-    let root_serial = root_prefers_single_thread(Path::new(&search_root));
     let timeout_walk = timeout_triggered.clone();
     let scan_status_walk = scan_status.clone();
     rayon::spawn(move || {

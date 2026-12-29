@@ -420,8 +420,12 @@ Options:
       Exclude hidden files/directories (dotfiles). By default, unearth includes
       hidden entries.
   --threads N
-      Set worker thread count for unearth and directory size calculations.
-      Must be a positive integer. Default: 8.
+      Override scan workers for live searches and index maintenance.
+      Use a positive integer. Live scans default to one worker on HDDs,
+      up to eight on SSDs and up to sixteen on NVMe. Unknown removable
+      storage under /media and Android shared storage retain the serial
+      fallback. Index maintenance uses up to eight workers by default
+      (up to sixteen for recent queries).
   --cache-raw
       Save matched directories to:
       /tmp/fzf-history-$USER/universal-last-dirs-<fish pid>

@@ -160,6 +160,7 @@ pub(crate) fn walk_fast(
     type_flag: Option<TypeFlag>,
     full_path_match: bool,
     serial_subtree: bool,
+    threads_explicit: bool,
     timeout_flag: &Arc<AtomicBool>,
     scan_status: &LiveScanStatus,
 ) {
@@ -177,6 +178,7 @@ pub(crate) fn walk_fast(
         type_flag,
         full_path_match,
         serial_subtree,
+        threads_explicit,
         timeout_flag,
         scan_status,
         None,
@@ -198,6 +200,7 @@ fn walk_fast_inner(
     type_flag: Option<TypeFlag>,
     full_path_match: bool,
     serial_subtree: bool,
+    threads_explicit: bool,
     timeout_flag: &Arc<AtomicBool>,
     scan_status: &LiveScanStatus,
     inherited_ignore: Option<Arc<SimpleIgnoreRules>>,
@@ -324,6 +327,7 @@ fn walk_fast_inner(
                 type_flag,
                 full_path_match,
                 true,
+                threads_explicit,
                 timeout_flag,
                 scan_status,
                 ignore_rules.clone(),
@@ -335,7 +339,7 @@ fn walk_fast_inner(
         subdirs
             .into_par_iter()
             .for_each_with(tx.clone(), |tx_clone, subdir| {
-                let next_serial = root_prefers_single_thread(&subdir);
+                let next_serial = !threads_explicit && removable_boundary(&subdir);
                 walk_fast_inner(
                     subdir,
                     re,
@@ -348,6 +352,7 @@ fn walk_fast_inner(
                     type_flag,
                     full_path_match,
                     next_serial,
+                    threads_explicit,
                     timeout_flag,
                     scan_status,
                     ignore_rules.clone(),
@@ -585,7 +590,7 @@ fn walk_rayon_worker_inner(
         subdirs
             .into_par_iter()
             .for_each_with(tx.clone(), |tx_clone, subdir| {
-                let next_serial = root_prefers_single_thread(&subdir);
+                let next_serial = !opts.threads_explicit && removable_boundary(&subdir);
                 walk_rayon_worker_inner(
                     subdir,
                     re,
@@ -818,14 +823,57 @@ pub(crate) fn should_skip_root_size_tree(path: &str) -> bool {
         .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{}/", prefix)))
 }
 
-pub(crate) fn root_prefers_single_thread(path: &Path) -> bool {
+// A search from / may span removable drives. Keep that boundary cheap:
+// storage topology is resolved at scan roots, never in the recursive loop.
+fn removable_boundary(path: &Path) -> bool {
     path == Path::new("/media")
-        || path.starts_with("/media/")
         || (cfg!(target_os = "android")
-            && (path == Path::new("/storage")
-                || path.starts_with("/storage/")
-                || path == Path::new("/mnt")
-                || path.starts_with("/mnt/")))
+            && (path == Path::new("/storage") || path == Path::new("/mnt")))
+}
+
+pub(crate) fn root_prefers_single_thread(path: &Path) -> bool {
+    path.starts_with("/media")
+        || (cfg!(target_os = "android")
+            && (path.starts_with("/storage") || path.starts_with("/mnt")))
+}
+
+pub(crate) fn scan_threads_for_root(opts: &Options, root: &Path, default: usize) -> usize {
+    root_threads(opts, root, |kind| kind.scan_threads(default))
+}
+
+pub(super) fn live_threads_for_root(opts: &Options, root: &Path, default: usize) -> usize {
+    root_threads(opts, root, |kind| {
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        live_workers(kind, default, available)
+    })
+}
+
+fn live_workers(kind: fsx::storage::StorageKind, default: usize, available: usize) -> usize {
+    // Only NVMe benefits from raising the live traversal budget to the media cap.
+    let budget = if kind == fsx::storage::StorageKind::Nvme {
+        available
+    } else {
+        default.min(available)
+    };
+    kind.scan_threads(budget)
+}
+
+fn root_threads(
+    opts: &Options,
+    root: &Path,
+    automatic: impl FnOnce(fsx::storage::StorageKind) -> usize,
+) -> usize {
+    if opts.threads_explicit {
+        return opts.threads_override.max(1);
+    }
+    if removable_boundary(root) {
+        return 1;
+    }
+    let kind = fsx::storage::for_path(root);
+    if kind == fsx::storage::StorageKind::Unknown && root_prefers_single_thread(root) {
+        return 1;
+    }
+    automatic(kind)
 }
 
 pub(crate) fn effective_search_root(
@@ -875,20 +923,33 @@ pub(crate) fn effective_threads_override(
     if opts.threads_explicit {
         return opts.threads_override;
     }
-    let Some(root) = effective_search_root(opts, content_spec) else {
-        return opts.threads_override;
-    };
-    if root_prefers_single_thread(&root) {
-        1
-    } else {
-        opts.threads_override
-    }
+    let root = effective_search_root(opts, content_spec).unwrap_or_else(|| PathBuf::from("/"));
+    live_threads_for_root(opts, &root, opts.threads_override)
 }
 
-pub(crate) fn initialize_search_workers(opts: &Options, content_spec: Option<&ContainsAllSpec>) {
+pub(crate) fn initialize_search_workers(
+    opts: &Options,
+    content_spec: Option<&ContainsAllSpec>,
+) -> bool {
+    let threads = effective_threads_override(opts, content_spec);
     let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(effective_threads_override(opts, content_spec))
+        .num_threads(threads)
         .build_global();
+    threads == 1
+}
+
+#[cfg(test)]
+#[test]
+fn live_worker_limits_follow_storage_and_cpu_budget() {
+    use fsx::storage::StorageKind::*;
+    for default in [8, 12] {
+        assert_eq!(live_workers(Nvme, default, 32), 16);
+        assert_eq!(live_workers(Nvme, default, 4), 4);
+        assert_eq!(live_workers(Ssd, default, 32), 8);
+        assert_eq!(live_workers(Hdd, default, 32), 1);
+        assert_eq!(live_workers(Unknown, default, 32), default);
+        assert_eq!(live_workers(Unknown, default, 4), 4);
+    }
 }
 
 #[cfg(test)]
@@ -1049,6 +1110,7 @@ mod cancellation_tests {
                 None,
                 false,
                 true,
+                false,
                 &stop_worker,
                 &LiveScanStatus::default(),
             );

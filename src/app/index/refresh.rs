@@ -1291,11 +1291,7 @@ fn refresh_index_root_path_cancellable(
         path: lock_path,
         owner: refresh_lock_owner(),
     };
-    let scan_threads = if root_prefers_single_thread(&root) {
-        1
-    } else {
-        opts.threads_override.max(1)
-    };
+    let scan_threads = scan_threads_for_root(opts, &root, opts.threads_override);
     let scanned_entries = scan_index_root_cancellable(&root, &root_key, scan_threads, cancel)?;
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err("index scan interrupted".to_string());
@@ -1758,11 +1754,13 @@ pub(crate) fn spawn_index_refresh(root_key: &str, opts: &Options, force: bool) {
         return;
     };
     let mut command = Command::new(exe);
+    command.arg("--index-refresh").arg(root_key);
+    if opts.threads_explicit {
+        command
+            .arg("--threads")
+            .arg(opts.threads_override.to_string());
+    }
     command
-        .arg("--index-refresh")
-        .arg(root_key)
-        .arg("--threads")
-        .arg(opts.threads_override.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

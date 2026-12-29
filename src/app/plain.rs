@@ -1,6 +1,6 @@
 //! Live name searches without metadata or styling. Positional searches stream;
 //! --path preserves the contains-all contract of sorting before escaping.
-use super::filesystem::root_prefers_single_thread;
+use super::filesystem::{live_threads_for_root, root_prefers_single_thread};
 use super::model::{Options, SearchRun, TypeFlag};
 use super::presentation::{can_stream_direct, escape_terminal_text};
 use super::streaming::{StreamingWriter, STREAM_FLUSH_INTERVAL};
@@ -224,11 +224,7 @@ pub(super) fn search(
         opts,
     };
     let status = LiveScanStatus::default();
-    let threads = if opts.threads_explicit {
-        opts.threads_override
-    } else {
-        std::thread::available_parallelism().map_or(1, usize::from).min(12)
-    };
+    let threads = live_threads_for_root(opts, &root, 12);
     let threads = threads.min((fsx_dir::descriptor_limit().saturating_sub(16) / 4).max(1));
     let (sender, rx) = bounded(64);
     let output = Output {

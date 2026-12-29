@@ -241,13 +241,11 @@ pub(crate) fn recent_refresh_threads(opts: &Options, root: &Path) -> usize {
     if opts.threads_explicit {
         return opts.threads_override;
     }
-    if root_prefers_single_thread(root) {
-        return 1;
-    }
-    std::thread::available_parallelism()
+    let default = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(opts.threads_override)
-        .clamp(1, 16)
+        .clamp(1, 16);
+    scan_threads_for_root(opts, root, default)
 }
 
 /// A global activity cursor wins for broad roots and small limits, but can
@@ -343,6 +341,8 @@ pub(crate) fn run_recent_indexed(
         drop(conn);
         let mut refresh_opts = opts.clone();
         refresh_opts.threads_override = recent_refresh_threads(opts, Path::new(&refresh_root));
+        // Already resolved for this root, including any explicit override.
+        refresh_opts.threads_explicit = true;
         refresh_index_root(&refresh_root, &refresh_opts)?;
         open_index_db_for_search()?
     };

@@ -2511,11 +2511,7 @@ fn reconcile_subtree(
         return tx.commit().map_err(|e| e.to_string());
     }
     let root_key = normalize_index_dir(&path);
-    let threads = if root_prefers_single_thread(&path) {
-        1
-    } else {
-        opts.threads_override.max(1)
-    };
+    let threads = scan_threads_for_root(opts, &path, opts.threads_override);
     let entries = scan_index_root_cancellable(&path, &root_key, threads, Some(&WATCH_STOP))?;
     reconcile_subtree_from_entries(conn, &path, entries, caches)
 }
@@ -2705,11 +2701,7 @@ fn start_inotify(
     }
     for root in roots {
         if let Some(entries) = scans.get_mut(&root.key) {
-            let threads = if root_prefers_single_thread(&root.path) {
-                1
-            } else {
-                opts.threads_override.max(1)
-            };
+            let threads = scan_threads_for_root(opts, &root.path, opts.threads_override);
             populate_scanned_index_metadata_cancellable(entries, threads, Some(&WATCH_STOP))?;
         }
     }
