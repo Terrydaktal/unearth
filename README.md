@@ -12,7 +12,8 @@ cargo build --locked --release --no-default-features --bin unearth --target-dir 
 
 The default release build produces the indexed short-lived `unearth` client without watcher-only
 code. The `index` feature is optional; `--no-default-features` produces a genuinely SQLite-free
-live client. The `jemalloc` feature is also optional for Android builds without an NDK C compiler.
+live client. The short-lived client uses the system allocator by default.
+Use `--features jemalloc` to opt in; the `watcher` feature still enables it automatically.
 Build `fsxd` with the `watcher` feature when installing the live index service.
 `unearthd` remains a compatibility entry point. Cargo fetches the shared
 [fsx-core](https://github.com/Terrydaktal/fsx-core) library and the Linux/Android

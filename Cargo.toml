@@ -8,7 +8,7 @@ description = "Live and indexed filesystem search, with the optional fsxd watche
 default-run = "unearth"
 
 [features]
-default = ["index", "jemalloc"]
+default = ["index"]
 index = ["dep:rusqlite", "fsx/index"]
 jemalloc = ["dep:jemallocator"]
 watcher = ["index", "jemalloc", "dep:jemalloc-sys", "dep:libc"]
