@@ -1,0 +1,13 @@
+{
+  "owner": "unearth",
+  "requirements": {
+    "SEARCH-OUTPUT": {"artifacts": ["indexed", "live-only"], "check": "output_contract/test_unearth_output.py", "contract": "Correct path sets, filters, ordering, terminal styles, raw caches and root failure behavior."},
+    "SEARCH-STREAM": {"artifacts": ["indexed", "live-only"], "check": "output_contract/test_unearth_streaming.py", "contract": "Plain, styled pipe and styled PTY results arrive before directory traversal ends."},
+    "SEARCH-DEADLINE": {"artifacts": ["indexed", "live-only"], "check": "output_contract/test_unearth_timeout.py", "contract": "No default deadline; explicit finite/zero deadlines and foreground Ctrl-C remain effective."},
+    "INDEX-QUERY": {"artifacts": ["indexed"], "check": "output_contract/test_index_queries.py", "contract": "Exact binary path framing; no stale result if watcher coverage becomes dirty during the socket handshake."},
+    "INDEX-FREE": {"artifacts": ["live-only"], "check": "live_no_index.sh", "contract": "Live full-path search does not create a database and cannot enable index mode."},
+    "WATCH-FRESH": {"artifacts": ["indexed", "fsxd"], "check": "live_watcher.sh", "contract": "A private watcher publishes initial state and converges after live create, rename, removal and restart."},
+    "PKG-IDENTITY": {"artifacts": ["indexed", "fsxd", "unearthd", "live-only"], "check": "artifact_identity.py", "contract": "CLI flags, ELF product record, application SHA/dirty state and per-build reservation agree outside the checkout."},
+    "CAPTURE-SAFETY": {"artifacts": ["capture script"], "check": "capture_fsxd.py", "contract": "Capture only into a new private directory, tolerate unavailable helpers and never overwrite an existing destination."}
+  }
+}

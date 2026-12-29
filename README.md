@@ -180,6 +180,20 @@ For automation, use the bounded read-only JSON snapshot. It never repairs stale 
 unearth --watch-status-json
 ```
 
+For a stalled Linux watcher, `tools/build/capture-fsxd.sh PID NEW_OUTPUT_DIR`
+captures process status, limits, command line and any available stack/debugger
+or coredump metadata. Choose the PID of the intended watcher and a new directory
+under an existing private parent. Attaching a debugger can briefly pause it;
+captures can contain private paths and values. No elevation is attempted.
+
+The release CLI contracts live in `tests/output_contract/`. After a release
+build, run `python3 -m unittest discover -v -s tests/output_contract`.
+Set `UNEARTH_BIN` to select a specific artifact. For SQLite-free builds,
+select `-p 'test_unearth*.py'` (21 live cases); the full suite also checks
+index record framing and fallback when a watcher becomes dirty mid-query.
+Linux, Python, a C compiler, and PTYs are needed for the streaming/deadline
+fixtures; binutils is used by `tests/artifact_identity.py` for ELF inspection.
+
 Collect one-second resource samples for a watcher with:
 
 ```bash
