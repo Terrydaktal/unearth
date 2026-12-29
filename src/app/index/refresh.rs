@@ -299,22 +299,29 @@ fn load_existing_string_ids(
     conn: &Connection,
     values: &std::collections::HashSet<String>,
 ) -> Result<HashMap<String, i64>, String> {
-    if values.is_empty() {
-        return Ok(HashMap::new());
+    // A single root can have more distinct names than SQLite permits bindings.
+    let mut ids = HashMap::new();
+    let mut remaining = values.iter();
+    let mut batch = Vec::with_capacity(INDEX_INSERT_BATCH_SIZE);
+    while remaining.len() > 0 {
+        batch.clear();
+        batch.extend(remaining.by_ref().take(INDEX_INSERT_BATCH_SIZE));
+        let placeholders = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id, value FROM strings WHERE value IN ({placeholders})");
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_from_iter(&batch), |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(0)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (value, id) = row.map_err(|e| e.to_string())?;
+            ids.insert(value, id);
+        }
     }
-    let values = values.iter().collect::<Vec<_>>();
-    let placeholders = std::iter::repeat_n("?", values.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!("SELECT id, value FROM strings WHERE value IN ({placeholders})");
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params_from_iter(values), |row| {
-            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(0)?))
-        })
-        .map_err(|e| e.to_string())?;
-    rows.map(|row| row.map_err(|e| e.to_string()))
-        .collect::<Result<HashMap<_, _>, _>>()
+    Ok(ids)
 }
 
 pub(crate) fn next_index_id(conn: &Connection, table: &str) -> Result<i64, String> {
@@ -1862,6 +1869,22 @@ mod scan_completion_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn string_lookup_exceeds_sqlite_variable_limit() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE strings (id INTEGER PRIMARY KEY, value TEXT UNIQUE);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<33001)
+             INSERT INTO strings SELECT i, 'file-' || i FROM n;",
+        )
+        .unwrap();
+        let names = (0..=33_001).map(|i| format!("file-{i}")).collect();
+        let ids = super::load_existing_string_ids(&conn, &names).unwrap();
+        assert_eq!(ids.len(), 33_001);
+        assert!(!ids.contains_key("file-0"));
+        assert!(ids.iter().all(|(name, id)| name == &format!("file-{id}")));
+    }
 
     #[test]
     fn child_read_errors_abort_index_scans() {
