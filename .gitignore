@@ -1,2 +1,4 @@
 /target/
 .codex
+/.app-version/
+__pycache__/

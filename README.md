@@ -21,6 +21,18 @@ Build `fsxd` with the `watcher` feature when installing the live index service.
 at the Git revisions pinned in `Cargo.toml` and `Cargo.lock`. No sibling checkout
 or installed find2fd executable is required.
 
+Build from a full, writable Git clone (not a shallow clone or a source ZIP)
+with Git and Python 3.11+ on the build host. No Python or Git is needed to
+run the binaries. The tracked `APP-VERSION` epoch and this repository's
+reachable commit count determine the version prefix. Each actual Cargo build
+script run reserves a counter for that commit and component in ignored
+`.app-version/`; no-op builds reuse the embedded stamp. Fresh checkouts
+start their own counters. The Cargo manifest's dependency version is separate.
+Build all three together with `cargo build --locked --release --features watcher --bins`
+to give them the same stamp. `--version` and the ELF record name the executable;
+`--build-info` additionally includes the application SHA and dirty state
+(`unearthd` retains the compatibility package name `unearth`).
+
 ## Source structure
 
 `src/app.rs` is the small composition root. The responsibility boundaries are:

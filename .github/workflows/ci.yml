@@ -10,17 +10,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Default indexed client without watcher code
+        run: |
+          cargo build --locked --release --bin unearth
+          python3 tests/artifact_identity.py --client-only target/release
+          UNEARTH_BIN="$PWD/target/release/unearth" python3 -m unittest discover -v -s tests/output_contract
       - name: Indexed client, daemon and compatibility entry point
         run: |
           cargo test --locked --all-features
           cargo build --locked --release --features watcher --bins
           python3 tests/artifact_identity.py target/release
+          UNEARTH_BIN="$PWD/target/release/unearth" python3 -m unittest discover -v -s tests/output_contract
           UNEARTH_BIN="$PWD/target/release/unearth" FSXD_BIN="$PWD/target/release/fsxd" bash tests/live_watcher.sh
+          python3 tests/capture_fsxd.py
       - name: SQLite-free live client
         run: |
           cargo test --locked --no-default-features
           deps="$(cargo tree --locked --no-default-features --edges normal,build)"
           if grep -E '(rusqlite|libsqlite3-sys) v' <<< "$deps"; then exit 1; fi
           bash tests/live_no_index.sh
+          python3 tests/artifact_identity.py --client-only target/live-only/release
+          UNEARTH_BIN="$PWD/target/live-only/release/unearth" python3 -m unittest discover -v -s tests/output_contract -p 'test_unearth*.py'

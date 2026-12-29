@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 fn app_build_info(package: &'static str, version: &'static str) -> fsx::build_info::BuildInfo {
     fsx::build_info::BuildInfo {
-        git_sha: env!("FSX_APP_GIT_SHA"),
+        git_sha: env!("APP_VERSION_COMMIT"),
         git_dirty: env!("FSX_APP_GIT_DIRTY") == "true",
         ..fsx::build_info::current(package, version)
     }
