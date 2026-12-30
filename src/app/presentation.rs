@@ -24,7 +24,7 @@ fn result_path(path: &str, encoded: bool) -> PathBuf {
 
 pub(crate) fn style_enabled(opts: &Options, stdout_is_tty: bool) -> bool {
     match opts.color_when {
-        super::model::ColorWhen::Auto => stdout_is_tty,
+        super::model::ColorWhen::Auto => fsx::terminal::auto_color(stdout_is_tty),
         super::model::ColorWhen::Always => true,
         super::model::ColorWhen::Never => false,
     }
@@ -361,13 +361,13 @@ pub(crate) fn add_info_transform(
                 )
             })
             .unwrap_or_else(|| "-".to_string());
-        let mut human_size = format_size_iec(
-            item.metadata
-                .as_ref()
-                .map(|metadata| metadata.len())
-                .or(item.indexed_size)
-                .unwrap_or(0),
-        );
+        let mut bytes = item
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.len())
+            .or(item.indexed_size)
+            .unwrap_or(0);
+        let mut human_size = format_size_iec(bytes);
         let mut extra = String::new();
         if context.opts.long_extended {
             if item.is_symlink {
@@ -380,6 +380,7 @@ pub(crate) fn add_info_transform(
                 }
             } else if item.is_dir {
                 if let Some(stats) = get_dirsize_stats(&item.path, item.path_encoded, cache) {
+                    bytes = stats.bytes;
                     human_size = stats.human;
                     extra = format!(" {}", stats.files);
                 }
@@ -387,19 +388,15 @@ pub(crate) fn add_info_transform(
         }
         let path_display = render_styled_path(&item, context);
         max_size_width = max_size_width.max(human_size.len());
-        rows.push((Some((dt_str, human_size, extra)), path_display));
+        rows.push((dt_str, human_size, bytes, extra, path_display));
     }
     let mut out = Vec::with_capacity(rows.len());
-    for (info, path_display) in rows {
-        if let Some((dt_str, human_size, extra)) = info {
-            let padded_size = format!("{:>width$}", human_size, width = max_size_width);
-            let size_display = style_size(&padded_size, context.use_style);
-            let date_display = fsx::terminal::dim_text(&dt_str, context.use_style);
-            out.push(format!(
-                "{} {}{} {}",
-                date_display, size_display, extra, path_display
-            ));
-        }
+    for (dt_str, human_size, bytes, extra, path_display) in rows {
+        let size_display = fsx::terminal::size_field(&human_size, bytes, context.use_style);
+        let date_display = fsx::terminal::dim_text(&dt_str, context.use_style);
+        out.push(format!(
+            "{date_display} {size_display:>max_size_width$}{extra} {path_display}"
+        ));
     }
     out
 }
@@ -411,27 +408,24 @@ pub(crate) fn sizes_transform(
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let compact = if should_skip_root_size_tree(&item.path) {
-            "-".to_string()
+        let path_display = render_styled_path(&item, context);
+        if should_skip_root_size_tree(&item.path) {
+            out.push(format!("-\t{path_display}"));
         } else {
             let bytes = size_bytes_for_result(&item, context.opts, cache);
-            format_size_compact_3(bytes)
-        };
-        let path_display = render_styled_path(&item, context);
-        out.push(format!(
-            "{}\t{}",
-            style_size(&compact, context.use_style),
-            path_display
-        ));
+            let compact = format_size_compact_3(bytes);
+            let field = fsx::terminal::size_field(&compact, bytes, context.use_style);
+            out.push(format!("{field}\t{path_display}"));
+        }
     }
     out
 }
 
-pub(crate) fn style_size(size: &str, use_style: bool) -> String {
+fn style_count(count: &str, use_style: bool) -> String {
     if use_style {
-        format!("\x1b[1;96m{}\x1b[0m", size)
+        format!("\x1b[1;96m{count}\x1b[0m")
     } else {
-        size.to_string()
+        count.to_string()
     }
 }
 
@@ -472,7 +466,7 @@ pub(crate) fn counts_summary_transform(
             indexed_size: None,
         };
         let folder_display = render_styled_path(&folder_item, context);
-        let count_display = style_size(&format!("{:>7}", n), context.use_style);
+        let count_display = style_count(&format!("{:>7}", n), context.use_style);
         out.push(format!("{}  {}", count_display, folder_display));
     }
     out

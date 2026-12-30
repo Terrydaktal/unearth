@@ -16,10 +16,10 @@ live client. The short-lived client uses the system allocator by default.
 Use `--features jemalloc` to opt in; the `watcher` feature still enables it automatically.
 Build `fsxd` with the `watcher` feature when installing the live index service.
 `unearthd` remains a compatibility entry point. Cargo fetches the shared
-[fsx-core](https://github.com/Terrydaktal/fsx-core) library and the Linux/Android
+[fsx-core](https://github.com/Terrydaktal/fsx-core) library at its pinned
+revision, along with the Linux/Android
 [fsx-dir](https://github.com/Terrydaktal/find2fd/tree/main/rust/fsx-dir) directory reader
-at the Git revisions pinned in `Cargo.toml` and `Cargo.lock`. No sibling checkout
-or installed find2fd executable is required.
+at its pinned Git revision. No installed find2fd executable is required.
 
 Build from a full, writable Git clone (not a shallow clone or a source ZIP)
 with Git and Python 3.11+ on the build host. No Python or Git is needed to
@@ -61,7 +61,7 @@ to give them the same stamp. `--version` and the ELF record name the executable;
 The default client does not compile the watcher subsystem. `fsxd` is built with the
 `watcher` feature and owns the shared fsx live index.
 
-Unearth consumes the sibling `fsx` crate for terminal escaping, file-URI encoding, compact size
+Unearth consumes the shared `fsx` crate for terminal escaping, file-URI encoding, compact size
 formatting, and canonical lexical directory keys. Unearth retains search policy, LS_COLORS
 precedence, SQLite schema, snapshot formats, and watcher state-machine behavior locally.
 
@@ -395,6 +395,10 @@ Options:
       Show the activity date and size (B, KiB, MiB, GiB, TiB) at the start of
       each line. Dates share Twig's ls-style layout and dim colour: recent
       entries use D Mon HH:MM and older entries use D Mon  YYYY.
+  --color=auto|always|never
+      Sizes blend from green through yellow (1 GiB) to dark red (500 GiB).
+      Sizes of 500 GiB or more are bold.
+      A nonempty NO_COLOR disables automatic colour.
   --sizes
       Show compact sizes for matching files and recursively computed sizes
       for matching directories as: SIZE<TAB>PATH.
