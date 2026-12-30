@@ -286,7 +286,7 @@ checksum = "26b73573e6edcd2af0cdf47bd6cb58f0b3839491263c314eaad1ccf24430e1de"
 [[package]]
 name = "fsx"
 version = "0.1.0"
-source = "git+https://github.com/Terrydaktal/fsx-core.git?rev=cb2384fa1724ad414556d12297dcf2eb607ac515#cb2384fa1724ad414556d12297dcf2eb607ac515"
+source = "git+https://github.com/Terrydaktal/fsx-core.git?rev=966b9b6d71e2b412a5c18297d508c89304ff17e3#966b9b6d71e2b412a5c18297d508c89304ff17e3"
 dependencies = [
  "chrono",
  "ignore",

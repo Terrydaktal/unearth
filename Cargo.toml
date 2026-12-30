@@ -28,7 +28,7 @@ path = "src/bin/unearthd.rs"
 required-features = ["watcher"]
 
 [dependencies]
-fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "cb2384fa1724ad414556d12297dcf2eb607ac515", features = ["colors", "ignore", "terminal", "ntfs", "scan"] }
+fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "966b9b6d71e2b412a5c18297d508c89304ff17e3", features = ["colors", "ignore", "terminal", "ntfs", "scan"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 regex = "1"
 rayon = "1"

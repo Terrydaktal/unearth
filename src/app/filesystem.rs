@@ -5,15 +5,13 @@ use super::scan_status::LiveScanStatus;
 use super::streaming::STREAM_FLUSH_INTERVAL;
 use super::{NTFS_FS_TYPES, ROOT_SIZE_SKIP_TREES};
 use crossbeam_channel::Sender;
-use jwalk::WalkDir;
 use rayon::prelude::*;
 use regex::Regex;
-use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -620,114 +618,7 @@ pub(crate) fn detect_mount_info(path: &Path) -> Option<MountInfo> {
     })
 }
 
-pub(crate) fn ntfs_file_logical_size(file: &ntfs::NtfsFile, device: &mut fs::File) -> u64 {
-    fsx::ntfs::data_logical_size(file, device)
-}
-
-pub(crate) fn ntfs_find_subdir_record(
-    ntfs: &ntfs::Ntfs,
-    device: &mut fs::File,
-    start_record: u64,
-    rel_path: &Path,
-) -> Option<u64> {
-    let mut current_record = start_record;
-    if rel_path.as_os_str().is_empty() {
-        return Some(current_record);
-    }
-    for component in rel_path.components() {
-        let name = match component {
-            Component::Normal(name) => name.to_string_lossy().to_string(),
-            _ => continue,
-        };
-        let dir_file = ntfs.file(device, current_record).ok()?;
-        let index = dir_file.directory_index(device).ok()?;
-        let mut entries = index.entries();
-        let mut seen_records = HashSet::<u64>::new();
-        let mut next_record: Option<u64> = None;
-        while let Some(entry_result) = entries.next(device) {
-            let entry = match entry_result {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let entry_name = match fsx::ntfs::best_filename(&entry) {
-                Some(n) => n,
-                None => continue,
-            };
-            if entry_name == "." || entry_name == ".." {
-                continue;
-            }
-            let child_record = entry.file_reference().file_record_number();
-            if !seen_records.insert(child_record) {
-                continue;
-            }
-            if entry_name == name {
-                next_record = Some(child_record);
-                break;
-            }
-        }
-        current_record = next_record?;
-    }
-    Some(current_record)
-}
-
-pub(crate) fn ntfs_scan_subtree_record(
-    ntfs: &ntfs::Ntfs,
-    device: &mut fs::File,
-    top_record: u64,
-    count_files: bool,
-) -> (u64, u64) {
-    let mut total_size = 0u64;
-    let mut total_files = 0u64;
-    let mut stack = vec![top_record];
-    let mut seen_dirs = HashSet::<u64>::new();
-    while let Some(current_record) = stack.pop() {
-        if !seen_dirs.insert(current_record) {
-            continue;
-        }
-        let dir_file = match ntfs.file(device, current_record) {
-            Ok(file) => file,
-            Err(_) => continue,
-        };
-        let index = match dir_file.directory_index(device) {
-            Ok(i) => i,
-            Err(_) => continue,
-        };
-        let mut entries = index.entries();
-        let mut seen_records = HashSet::<u64>::new();
-        while let Some(entry_result) = entries.next(device) {
-            let entry = match entry_result {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let name = match fsx::ntfs::best_filename(&entry) {
-                Some(n) => n,
-                None => continue,
-            };
-            if name == "." || name == ".." {
-                continue;
-            }
-            let child_record = entry.file_reference().file_record_number();
-            if !seen_records.insert(child_record) {
-                continue;
-            }
-            let child_file = match ntfs.file(device, child_record) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            let child_is_dir = child_file.is_directory();
-            let child_is_reparse = fsx::ntfs::is_reparse_point(&child_file, device);
-            if child_is_dir && !child_is_reparse {
-                stack.push(child_record);
-            } else if !child_is_reparse {
-                total_size = total_size.saturating_add(ntfs_file_logical_size(&child_file, device));
-                if count_files {
-                    total_files = total_files.saturating_add(1);
-                }
-            }
-        }
-    }
-    (total_size, total_files)
-}
+use fsx::ntfs::find_subdir_record as ntfs_find_subdir_record;
 
 pub(crate) fn get_dir_stats_ntfs_mft(path: &Path, count_files: bool) -> io::Result<(u64, u64)> {
     let canonical_base = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -747,29 +638,27 @@ pub(crate) fn get_dir_stats_ntfs_mft(path: &Path, count_files: bool) -> io::Resu
         .unwrap_or(Path::new(""));
     let base_record = ntfs_find_subdir_record(&ntfs, &mut device, root_record, rel_path)
         .ok_or_else(|| io::Error::other("base directory not found in mft"))?;
-    Ok(ntfs_scan_subtree_record(
+    let stats = fsx::ntfs::scan_subtree(
         &ntfs,
         &mut device,
         base_record,
-        count_files,
-    ))
+        true,
+        fsx::ntfs::Accounting::Logical,
+    );
+    Ok((stats.bytes, if count_files { stats.files } else { 0 }))
 }
 
 pub(crate) fn get_dir_stats_walk(path: &Path, count_files: bool) -> (u64, u64) {
     let mut bytes = 0u64;
     let mut files = 0u64;
-    for entry_res in WalkDir::new(path).follow_links(false) {
-        let Ok(entry) = entry_res else { continue };
-        let file_type = entry.file_type();
-        if !file_type.is_file() {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            bytes = bytes.saturating_add(meta.len());
-        }
-        if count_files {
-            files = files.saturating_add(1);
-        }
+    let mut pending = vec![path.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let _ = fsx::scan::walk::read_files(&dir, false, &mut pending, |_, size| {
+            bytes = bytes.saturating_add(size.unwrap_or(0));
+            if count_files {
+                files = files.saturating_add(1);
+            }
+        });
     }
     if bytes == u64::MAX || files == u64::MAX {
         eprintln!("unearth: warning: filesystem aggregate overflowed u64 and was saturated");
@@ -849,13 +738,7 @@ pub(super) fn live_threads_for_root(opts: &Options, root: &Path, default: usize)
 }
 
 fn live_workers(kind: fsx::storage::StorageKind, default: usize, available: usize) -> usize {
-    // Only NVMe benefits from raising the live traversal budget to the media cap.
-    let budget = if kind == fsx::storage::StorageKind::Nvme {
-        available
-    } else {
-        default.min(available)
-    };
-    kind.scan_threads(budget)
+    fsx::storage::Workload::Search { default }.workers(kind, available)
 }
 
 fn root_threads(
