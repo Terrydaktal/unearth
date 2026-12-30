@@ -69,7 +69,7 @@ const INDEX_INCREMENTAL_CHANGE_DIVISOR: usize = 5;
 #[cfg(feature = "index")]
 const INDEX_REFRESH_LOCK_EMPTY_GRACE: Duration = Duration::from_secs(10);
 #[cfg(feature = "index")]
-const INDEX_SNAPSHOT_MAGIC: &[u8; 8] = b"UNRTHS01";
+use fsx::snapshot::MAGIC as INDEX_SNAPSHOT_MAGIC;
 #[cfg(feature = "index")]
 const INDEX_MANIFEST_MAGIC: &[u8; 8] = b"UNRMNF05";
 #[cfg(feature = "index")]

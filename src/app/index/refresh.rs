@@ -102,74 +102,82 @@ pub(crate) fn scan_index_root_cancellable(
     threads: usize,
     cancel: Option<&'static AtomicBool>,
 ) -> Result<Vec<ScannedIndexEntry>, String> {
-    let mut entries: Vec<ScannedIndexEntry> = WalkDir::new(root)
-        .skip_hidden(false)
-        .parallelism(super::workers::parallelism(threads))
-        .process_read_dir({
-            let root_key = root_key.to_string();
-            move |_depth, _path, _state, children| {
-                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    children.clear();
-                    return;
-                }
-                for entry in children.iter_mut().flatten() {
-                    if let Some(child_path) = entry.read_children_path.as_ref() {
-                        if is_root_index_prune_child(&root_key, child_path.as_ref()) {
-                            entry.read_children_path = None;
-                        }
-                    }
-                }
+    let entries = std::sync::Mutex::new(Vec::new());
+    let error = std::sync::OnceLock::new();
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    let pool = super::workers::pool(threads);
+    fsx::discovery::with_pool(root.to_owned(), pool.as_deref(), |dir, pending| {
+        use fsx::scan::walk::{read_for_metadata, Action};
+        if cancelled() || error.get().is_some() {
+            return;
+        }
+        let mut batch = Vec::new();
+        let result = read_for_metadata(dir, |entry| {
+            if cancelled() || error.get().is_some() {
+                return Ok(Action::Prune);
             }
-        })
-        .into_iter()
-        .filter_map(|entry| {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return None;
-            }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => return Some(Err(error.to_string())),
-            };
-            let path = entry.path();
-            if let Err(error) = reject_child_read_error(
-                &path,
-                entry
-                    .read_children_error
-                    .as_ref()
-                    .map(|error| error as &dyn std::fmt::Display),
-            ) {
-                return Some(Err(error));
-            }
-            if path == root || path.file_name().is_none() || path.parent().is_none() {
-                return None;
-            }
-            let path = normalize_index_dir(&path);
+            let child = entry.path();
+            let path = normalize_index_dir(&child);
             if is_root_index_excluded_path(root_key, &path) {
-                return None;
+                return Ok(Action::Skip);
             }
-            let file_type = entry.file_type();
-            let kind = if file_type.is_dir() {
-                1
-            } else if file_type.is_symlink() {
-                2
-            } else {
-                0
+            let (meta, created) = entry
+                .metadata()
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", child.display())))?;
+            let kind = match meta.kind {
+                fsx::EntryKind::Directory => {
+                    if !is_root_index_prune_child(root_key, &child) {
+                        pending.push(child);
+                    }
+                    1
+                }
+                fsx::EntryKind::Symlink => 2,
+                _ => 0,
             };
-            Some(Ok(ScannedIndexEntry {
+            batch.push(ScannedIndexEntry {
                 path,
                 kind,
-                metadata: IndexMetadata::new([None, None, None, None, None, None, None]),
-            }))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                metadata: index_metadata(kind, &meta, created),
+            });
+            Ok(Action::Visit)
+        });
+        if let Err(e) = result {
+            let _ = error.set(reject_child_read_error(dir, Some(&e)).unwrap_err());
+        } else {
+            entries.lock().unwrap().append(&mut batch);
+        }
+    });
+    if cancelled() {
         return Err("index scan interrupted".to_string());
     }
-    populate_scanned_index_metadata_cancellable(&mut entries, threads, cancel)?;
+    if let Some(error) = error.into_inner() {
+        return Err(error);
+    }
+    let entries = entries.into_inner().unwrap();
     Ok(entries)
 }
 
+pub(crate) fn index_metadata(
+    kind: i64,
+    meta: &fsx::MetadataSnapshot,
+    created: Option<SystemTime>,
+) -> IndexMetadata {
+    let modified = meta.modified.and_then(system_time_to_unix_nanos);
+    let activity = modified.max(created.and_then(system_time_to_unix_nanos));
+    let hardlink = kind != 1 && meta.is_hardlink_candidate();
+    let checked = |n| i64::try_from(n).ok();
+    IndexMetadata::new([
+        modified,
+        checked(meta.logical_size),
+        checked(meta.allocated_size),
+        activity,
+        meta.device.filter(|_| hardlink).and_then(checked),
+        meta.inode.filter(|_| hardlink).and_then(checked),
+        meta.links.and_then(checked),
+    ])
+}
+
+#[cfg(feature = "watcher")]
 pub(crate) fn populate_scanned_index_metadata_cancellable(
     entries: &mut [ScannedIndexEntry],
     threads: usize,
@@ -184,38 +192,14 @@ pub(crate) fn populate_scanned_index_metadata_cancellable(
         } else {
             Cow::Borrowed(Path::new(&entry.path))
         };
-        let metadata = fs::symlink_metadata(path).ok();
-        let allocated_size = metadata
-            .as_ref()
-            .and_then(|metadata| i64::try_from(::fsx::metadata::allocated_size(metadata)).ok());
-        let link_count = metadata
-            .as_ref()
-            .and_then(|metadata| i64::try_from(metadata.nlink()).ok());
-        let (device, inode) = if entry.kind != 1
-            && metadata
-                .as_ref()
-                .is_some_and(|metadata| metadata.nlink() > 1)
-        {
-            (
-                metadata
-                    .as_ref()
-                    .and_then(|metadata| i64::try_from(metadata.dev()).ok()),
-                metadata
-                    .as_ref()
-                    .and_then(|metadata| i64::try_from(metadata.ino()).ok()),
-            )
-        } else {
-            (None, None)
+        entry.metadata = match fs::symlink_metadata(path) {
+            Ok(meta) => index_metadata(
+                entry.kind,
+                &fsx::metadata_snapshot(&meta),
+                meta.created().ok(),
+            ),
+            Err(_) => IndexMetadata::new([None; 7]),
         };
-        entry.metadata = IndexMetadata::new([
-            metadata.as_ref().and_then(metadata_mtime_nanos),
-            metadata.as_ref().and_then(metadata_size_i64),
-            allocated_size,
-            metadata.as_ref().and_then(metadata_activity_nanos),
-            device,
-            inode,
-            link_count,
-        ]);
     };
     if threads == 1 {
         entries.iter_mut().for_each(populate);
@@ -331,25 +315,6 @@ pub(crate) fn next_index_id(conn: &Connection, table: &str) -> Result<i64, Strin
         |row| row.get(0),
     )
     .map_err(|e| e.to_string())
-}
-
-pub(crate) fn metadata_mtime_nanos(metadata: &fs::Metadata) -> Option<i64> {
-    metadata.modified().ok().and_then(system_time_to_unix_nanos)
-}
-
-pub(crate) fn metadata_activity_nanos(metadata: &fs::Metadata) -> Option<i64> {
-    let modified = metadata_mtime_nanos(metadata);
-    let created = metadata.created().ok().and_then(system_time_to_unix_nanos);
-    match (modified, created) {
-        (Some(m), Some(c)) => Some(m.max(c)),
-        (Some(m), None) => Some(m),
-        (None, Some(c)) => Some(c),
-        (None, None) => None,
-    }
-}
-
-pub(crate) fn metadata_size_i64(metadata: &fs::Metadata) -> Option<i64> {
-    i64::try_from(metadata.len()).ok()
 }
 
 pub(crate) fn ensure_index_id(

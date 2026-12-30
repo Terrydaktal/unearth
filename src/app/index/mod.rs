@@ -9,7 +9,7 @@ use std::env;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 #[cfg(feature = "watcher")]
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use jwalk::WalkDir;
+#[cfg(feature = "watcher")]
 use rayon::prelude::*;
 
 mod protocol;

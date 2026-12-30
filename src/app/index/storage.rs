@@ -913,19 +913,7 @@ pub(crate) fn index_state_path(root_key: &str, suffix: &str) -> Option<PathBuf> 
     )))
 }
 
-pub(crate) fn stable_root_hash(root_key: &str) -> u64 {
-    root_key.bytes().fold(0xcbf29ce484222325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-    })
-}
-
-pub(crate) fn index_snapshot_path(root_key: &str) -> Option<PathBuf> {
-    Some(
-        unearth_cache_dir()?
-            .join("index")
-            .join(format!("{:016x}.snapshot", stable_root_hash(root_key))),
-    )
-}
+pub(crate) use fsx::snapshot::{path as index_snapshot_path, stable_root_hash};
 
 pub(crate) fn index_manifest_path(root_key: &str) -> Option<PathBuf> {
     Some(

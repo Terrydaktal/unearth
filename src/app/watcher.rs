@@ -2194,15 +2194,11 @@ fn upsert_observed_path(
     let dir_id = ensure_dir_chain_encoded(tx, parent_key, caches)?;
     let name_id = ensure_name_cached(tx, name, caches)?;
     let actor_id = actor_id_cached(tx, actor, now_nanos(), caches)?;
-    let link_count = i64::try_from(metadata.nlink()).ok();
-    let (device, inode) = if !is_dir && metadata.nlink() > 1 {
-        (
-            i64::try_from(metadata.dev()).ok(),
-            i64::try_from(metadata.ino()).ok(),
-        )
-    } else {
-        (None, None)
-    };
+    let facts = index_metadata(
+        kind,
+        &fsx::metadata_snapshot(metadata),
+        metadata.created().ok(),
+    );
     tx.prepare_cached("DELETE FROM entries WHERE dir_id=?1 AND name_id=?2 AND kind<>?3")
         .map_err(|e| e.to_string())?
         .execute(params![dir_id, name_id, kind])
@@ -2234,13 +2230,13 @@ fn upsert_observed_path(
             dir_id,
             name_id,
             kind,
-            metadata_mtime_nanos(metadata),
-            metadata_size_i64(metadata),
-            i64::try_from(::fsx::metadata::allocated_size(metadata)).ok(),
-            metadata_activity_nanos(metadata),
-            device,
-            inode,
-            link_count,
+            facts.mtime(),
+            facts.size(),
+            facts.allocated_size(),
+            facts.activity(),
+            facts.device(),
+            facts.inode(),
+            facts.link_count(),
             event_kind,
             actor_id,
             actor.uid,

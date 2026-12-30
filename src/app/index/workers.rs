@@ -42,19 +42,6 @@ where
     }
 }
 
-pub(super) fn parallelism(threads: usize) -> jwalk::Parallelism {
-    match pool(threads) {
-        // A nested walk must not wait for workers occupied by its own caller.
-        Some(pool) if pool.current_thread_index().is_none() => {
-            jwalk::Parallelism::RayonExistingPool {
-                pool,
-                busy_timeout: None,
-            }
-        }
-        _ => jwalk::Parallelism::Serial,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +52,12 @@ mod tests {
         let second = pool(3).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.current_num_threads(), 3);
-        assert!(first.install(|| matches!(parallelism(3), jwalk::Parallelism::Serial)));
+        first.install(|| {
+            fsx::discovery::with_pool(0, Some(&first), |depth, pending| {
+                if *depth == 0 {
+                    pending.extend(1..10);
+                }
+            })
+        });
     }
 }
