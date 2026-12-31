@@ -147,19 +147,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
-name = "crossbeam"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1137cd7e7fc0fb5d3c5a8678be38ec56e819125d8d7907411fe24ccb943faca8"
-dependencies = [
- "crossbeam-channel",
- "crossbeam-deque",
- "crossbeam-epoch",
- "crossbeam-queue",
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-channel"
 version = "0.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -183,15 +170,6 @@ name = "crossbeam-epoch"
 version = "0.9.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d6914041f254d6e9176c01941b21115dcfb7089e55135a35411081bd106ef3f"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-queue"
-version = "0.3.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "803d13fb3b09d88be9f4dbc29062c66b19bf7170867ceb746d2a8689bf6c7a26"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -286,11 +264,10 @@ checksum = "26b73573e6edcd2af0cdf47bd6cb58f0b3839491263c314eaad1ccf24430e1de"
 [[package]]
 name = "fsx"
 version = "0.1.0"
-source = "git+https://github.com/Terrydaktal/fsx-core.git?rev=966b9b6d71e2b412a5c18297d508c89304ff17e3#966b9b6d71e2b412a5c18297d508c89304ff17e3"
+source = "git+https://github.com/Terrydaktal/fsx-core.git?rev=535873e283b1b4ee9369fa0454c3c1c679505599#535873e283b1b4ee9369fa0454c3c1c679505599"
 dependencies = [
  "chrono",
  "ignore",
- "jwalk",
  "libc",
  "ntfs",
  "rayon",
@@ -448,16 +425,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "jwalk"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2735847566356cd2179a2a38264839308f7079fa96e6bd5a42d740460e003c56"
-dependencies = [
- "crossbeam",
- "rayon",
 ]
 
 [[package]]
@@ -848,10 +815,8 @@ dependencies = [
  "fsx-dir",
  "jemalloc-sys",
  "jemallocator",
- "jwalk",
  "libc",
  "memmap2",
- "ntfs",
  "rayon",
  "regex",
  "rusqlite",

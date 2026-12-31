@@ -153,8 +153,7 @@ impl Batch<'_> {
             }
             let action = if directory
                 && !q.opts.no_recurse
-                && !(dir.as_os_str().as_bytes() == b"/"
-                    && matches!(bytes, b"proc" | b"sys" | b"dev" | b"run"))
+                && !super::filesystem::prune_root_child(dir, bytes)
             {
                 Action::Descend
             } else {

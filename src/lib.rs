@@ -72,13 +72,7 @@ fn install_crash_capture(package: &'static str, version: &'static str) {
 }
 
 #[cfg(feature = "index")]
-fn escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-}
+use fsx::build_info::escape_json as escape;
 
 #[cfg(feature = "index")]
 fn crash_record_json(

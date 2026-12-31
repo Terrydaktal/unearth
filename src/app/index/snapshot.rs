@@ -44,8 +44,7 @@ pub(crate) fn write_snapshot_cache(path: &Path, lines: &[String]) -> io::Result<
     let tmp = path.with_extension(format!("tmp.{}", unique_temp_tag()));
     {
         let file = File::options()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&tmp)?;
@@ -59,73 +58,6 @@ pub(crate) fn write_snapshot_cache(path: &Path, lines: &[String]) -> io::Result<
     }
     fs::rename(tmp, path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-fn snapshot_owner_is_alive(contents: &str) -> bool {
-    let mut fields = contents.split_whitespace();
-    let Some(pid) = fields.next().and_then(|value| value.parse::<i64>().ok()) else {
-        return false;
-    };
-    let Some(starttime) = fields.next().and_then(|value| value.parse::<i64>().ok()) else {
-        return false;
-    };
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    stat.rsplit_once(") ")
-        .and_then(|(_, tail)| tail.split_whitespace().nth(19))
-        .and_then(|value| value.parse::<i64>().ok())
-        == Some(starttime)
-}
-
-fn acquire_snapshot_lock(path: &Path) -> io::Result<File> {
-    for _ in 0..2 {
-        match File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-        {
-            Ok(mut file) => {
-                let pid = std::process::id();
-                let starttime = fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|stat| {
-                        stat.rsplit_once(") ")?
-                            .1
-                            .split_whitespace()
-                            .nth(19)?
-                            .parse::<i64>()
-                            .ok()
-                    })
-                    .unwrap_or_default();
-                writeln!(file, "{pid} {starttime}")?;
-                file.sync_all()?;
-                return Ok(file);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let observed = fs::read_to_string(path).unwrap_or_default();
-                if snapshot_owner_is_alive(&observed) {
-                    return Err(error);
-                }
-                // A second reader closes the stale-owner TOCTOU window: do
-                // not remove a lock that another refresher replaced after
-                // the first read.
-                if fs::read_to_string(path).unwrap_or_default() != observed {
-                    continue;
-                }
-                if fs::remove_file(path).is_ok() {
-                    continue;
-                }
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "snapshot refresh lock is busy",
-    ))
 }
 
 pub(crate) fn spawn_snapshot_refresh() {
@@ -142,19 +74,7 @@ pub(crate) fn spawn_snapshot_refresh() {
     if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if acquire_snapshot_lock(&lock_path).is_err() {
-        return;
-    }
     let mut args = snapshot_args_key_parts();
     args.push("--snapshot-refresh".into());
-    if Command::new(exe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_err()
-    {
-        let _ = fs::remove_file(lock_path);
-    }
+    let _ = query_lock::spawn(Command::new(exe).args(args), &lock_path);
 }

@@ -23,6 +23,8 @@ impl SnapshotBudget {
     }
 
     pub(super) fn reserve(self: &Arc<Self>, bytes: usize) -> Option<Arc<SnapshotLease>> {
+        // Older supported compilers do not yet provide try_update.
+        #[allow(deprecated)]
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|total| *total <= self.limit)

@@ -1,5 +1,5 @@
 use super::filesystem::{
-    initialize_search_workers, root_prefers_single_thread, walk_fast, walk_rayon_worker, PathInfo,
+    initialize_search_workers, root_prefers_single_thread, LiveWalk, PathInfo,
 };
 use super::model::{
     ColorSpec, ContainsAllSpec, DirStatsCache, Options, SearchDirMode, SearchResult, SearchRun,
@@ -69,6 +69,60 @@ fn deferred_walk_channel<T>() -> (Sender<T>, Receiver<T>) {
     unbounded()
 }
 
+enum SearchRoots {
+    One(PathBuf),
+    Pattern(Regex),
+}
+
+impl SearchRoots {
+    fn from_options(opts: &Options) -> Result<Self, String> {
+        match opts
+            .positional
+            .get(1)
+            .map(|s| parse_search_dir(s, opts.regex_mode, opts.force_pattern_mode))
+        {
+            None => Ok(Self::One(PathBuf::from("."))),
+            Some(SearchDirMode::Path(path)) => Ok(Self::One(path.into())),
+            Some(SearchDirMode::Pattern(pattern)) => RegexBuilder::new(&pattern)
+                .case_insensitive(!opts.case_sensitive)
+                .build()
+                .map(Self::Pattern)
+                .map_err(|e| format!("Invalid search-directory regex: {e}")),
+        }
+    }
+
+    fn visit(self, walk: LiveWalk<'_>, run: impl Fn(&LiveWalk<'_>, PathBuf) + Sync + Send) {
+        match self {
+            Self::One(root) => run(&walk, root),
+            Self::Pattern(pattern) => {
+                // Discover raw names, never display strings. Discovery is
+                // recursive even when the requested listings are shallow.
+                let (sender, rx) = deferred_walk_channel();
+                LiveWalk {
+                    regex: &pattern,
+                    catch_all: false,
+                    kind: Some(TypeFlag::Dir),
+                    recursive: true,
+                    ..walk
+                }
+                .paths("/".into(), &sender);
+                drop(sender);
+                rx.into_iter().par_bridge().for_each(|chunk| {
+                    for root in chunk {
+                        if walk.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let serial = walk.serial
+                            || (!walk.options.threads_explicit
+                                && root_prefers_single_thread(&root.path));
+                        run(&LiveWalk { serial, ..walk }, root.path);
+                    }
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn run_standard(
     opts: &Options,
     cache: &mut DirStatsCache,
@@ -90,17 +144,11 @@ pub(crate) fn run_standard(
         .case_insensitive(!opts.case_sensitive)
         .build()
         .map_err(|e| format!("Invalid regex: {}", e))?;
-    let is_catch_all = name.regex == ".*" || name.regex == "^.*$";
+    let is_catch_all = matches!(name.regex.as_str(), ".*" | "^.*$" | "(?s:.*)" | "^(?s:.*)$");
+    let roots = SearchRoots::from_options(opts)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if super::plain::eligible(opts, use_style) {
-        let root = match opts.positional.get(1) {
-            None => Some(PathBuf::from(".")),
-            Some(raw) => match parse_search_dir(raw, opts.regex_mode, opts.force_pattern_mode) {
-                SearchDirMode::Path(p) => Some(PathBuf::from(p)),
-                SearchDirMode::Pattern(_) => None,
-            },
-        };
-        if let Some(root) = root {
+        if let SearchRoots::One(root) = roots {
             return super::plain::search(opts, root, &re, type_flag, false);
         }
     }
@@ -111,116 +159,26 @@ pub(crate) fn run_standard(
     if stream_direct {
         let (tx, rx) = bounded::<Vec<PathInfo>>(64);
         let opts_clone = opts.clone();
-        let timeout_fast = timeout_triggered.clone();
-        if opts.positional.len() == 1 {
-            let scan_status_walk = scan_status.clone();
-            rayon::spawn(move || {
-                walk_fast(
-                    PathBuf::from("."),
-                    &re,
-                    is_catch_all,
-                    &tx,
-                    opts_clone.visible_only,
-                    opts_clone.respect_ignore,
-                    opts_clone.no_recurse,
-                    opts_clone.follow_links,
-                    type_flag,
-                    false,
-                    root_serial,
-                    opts_clone.threads_explicit,
-                    &timeout_fast,
-                    &scan_status_walk,
-                )
-            });
-        } else {
-            let p_raw = &opts.positional[1];
-            let sd = parse_search_dir(p_raw, opts.regex_mode, opts.force_pattern_mode);
-            let sd_re = match &sd {
-                SearchDirMode::Pattern(pattern) => Some(
-                    RegexBuilder::new(pattern)
-                        .case_insensitive(!opts.case_sensitive)
-                        .build()
-                        .map_err(|e| format!("Invalid search-directory regex: {}", e))?,
-                ),
-                SearchDirMode::Path(_) => None,
-            };
-            let scan_status_walk = scan_status.clone();
-            rayon::spawn(move || match sd {
-                SearchDirMode::Path(p) => walk_fast(
-                    PathBuf::from(p),
-                    &re,
-                    is_catch_all,
-                    &tx,
-                    opts_clone.visible_only,
-                    opts_clone.respect_ignore,
-                    opts_clone.no_recurse,
-                    opts_clone.follow_links,
-                    type_flag,
-                    false,
-                    root_serial,
-                    opts_clone.threads_explicit,
-                    &timeout_fast,
-                    &scan_status_walk,
-                ),
-                SearchDirMode::Pattern(_) => {
-                    let mut roots = Vec::new();
-                    let (rtx, rrx) = deferred_walk_channel::<Vec<PathInfo>>();
-                    let Some(sd_re) = sd_re else {
-                        return;
-                    };
-                    walk_fast(
-                        PathBuf::from("/"),
-                        &sd_re,
-                        false,
-                        &rtx,
-                        opts_clone.visible_only,
-                        opts_clone.respect_ignore,
-                        false,
-                        opts_clone.follow_links,
-                        Some(TypeFlag::Dir),
-                        false,
-                        root_serial,
-                        opts_clone.threads_explicit,
-                        &timeout_fast,
-                        &scan_status_walk,
-                    );
-                    drop(rtx);
-                    for chunk in rrx {
-                        for info in chunk {
-                            roots.push(info.path);
-                        }
-                    }
-                    roots.into_par_iter().for_each_with(tx.clone(), |tx_c, d| {
-                        let next_serial = root_serial
-                            || (!opts_clone.threads_explicit && root_prefers_single_thread(&d));
-                        walk_fast(
-                            d,
-                            &re,
-                            is_catch_all,
-                            tx_c,
-                            opts_clone.visible_only,
-                            opts_clone.respect_ignore,
-                            opts_clone.no_recurse,
-                            opts_clone.follow_links,
-                            type_flag,
-                            false,
-                            next_serial,
-                            opts_clone.threads_explicit,
-                            &timeout_fast,
-                            &scan_status_walk,
-                        );
-                    });
-                }
-            });
-        }
-
+        let timeout_walk = timeout_triggered.clone();
+        let scan_status_walk = scan_status.clone();
+        rayon::spawn(move || {
+            roots.visit(
+                LiveWalk {
+                    options: &opts_clone,
+                    regex: &re,
+                    catch_all: is_catch_all,
+                    full_path: false,
+                    kind: type_flag,
+                    recursive: !opts_clone.no_recurse,
+                    serial: root_serial,
+                    stop: &timeout_walk,
+                    status: &scan_status_walk,
+                },
+                |walk, root| walk.paths(root, &tx),
+            );
+        });
         let stdout = io::stdout();
         let mut lock = StreamingWriter::new(128 * 1024, stdout.lock());
-        let mut cache_state = if opts.cache_output {
-            init_raw_cache_state()
-        } else {
-            None
-        };
         let mut emitted = 0usize;
         let mut stopped_by_limit = false;
 
@@ -235,9 +193,6 @@ pub(crate) fn run_standard(
                 } else {
                     info.path.to_string_lossy().into_owned()
                 };
-                if let Some(state) = cache_state.as_mut() {
-                    cache_raw_record_path(&raw_path, info.is_dir, path_encoded, state);
-                }
                 let display_path = escape_terminal_text(&raw_path);
                 lock.write_all(display_path.as_bytes())
                     .map_err(|e| e.to_string())?;
@@ -255,9 +210,6 @@ pub(crate) fn run_standard(
             lock.flush_if_due().map_err(|e| e.to_string())?;
         }
 
-        if let Some(state) = cache_state {
-            let _ = state.cache.finish();
-        }
         lock.flush().map_err(|e| e.to_string())?;
         return Ok(SearchRun {
             lines: Vec::new(),
@@ -274,100 +226,24 @@ pub(crate) fn run_standard(
         || opts.sizes;
     let (tx, rx) = bounded::<Vec<SearchResult>>(64);
     let opts_clone = opts.clone();
-    if opts.positional.len() == 1 {
-        let timeout_walk = timeout_triggered.clone();
-        let scan_status_walk = scan_status.clone();
-        rayon::spawn(move || {
-            walk_rayon_worker(
-                PathBuf::from("."),
-                &re,
-                is_catch_all,
-                &tx,
-                &opts_clone,
-                type_flag,
-                false,
-                false,
-                needs_metadata,
-                root_serial,
-                &timeout_walk,
-                &scan_status_walk,
-            )
-        });
-    } else {
-        let p_raw = &opts.positional[1];
-        match parse_search_dir(p_raw, opts.regex_mode, opts.force_pattern_mode) {
-            SearchDirMode::Path(p) => {
-                let timeout_walk = timeout_triggered.clone();
-                let scan_status_walk = scan_status.clone();
-                rayon::spawn(move || {
-                    walk_rayon_worker(
-                        PathBuf::from(p),
-                        &re,
-                        is_catch_all,
-                        &tx,
-                        &opts_clone,
-                        type_flag,
-                        false,
-                        false,
-                        needs_metadata,
-                        root_serial,
-                        &timeout_walk,
-                        &scan_status_walk,
-                    )
-                })
-            }
-            SearchDirMode::Pattern(sd_rx) => {
-                let sd_re = RegexBuilder::new(&sd_rx)
-                    .case_insensitive(!opts.case_sensitive)
-                    .build()
-                    .map_err(|e| format!("Invalid search-directory regex: {}", e))?;
-                let timeout_walk = timeout_triggered.clone();
-                let scan_status_walk = scan_status.clone();
-                rayon::spawn(move || {
-                    let mut roots = Vec::new();
-                    let (rtx, rrx) = deferred_walk_channel::<Vec<SearchResult>>();
-                    walk_rayon_worker(
-                        PathBuf::from("/"),
-                        &sd_re,
-                        false,
-                        &rtx,
-                        &opts_clone,
-                        Some(TypeFlag::Dir),
-                        false,
-                        false,
-                        false,
-                        root_serial,
-                        &timeout_walk,
-                        &scan_status_walk,
-                    );
-                    drop(rtx);
-                    for chunk in rrx {
-                        for r in chunk {
-                            roots.push(PathBuf::from(r.path));
-                        }
-                    }
-                    roots.into_par_iter().for_each_with(tx.clone(), |tx_c, d| {
-                        let next_serial = root_serial
-                            || (!opts_clone.threads_explicit && root_prefers_single_thread(&d));
-                        walk_rayon_worker(
-                            d,
-                            &re,
-                            is_catch_all,
-                            tx_c,
-                            &opts_clone,
-                            type_flag,
-                            false,
-                            false,
-                            needs_metadata,
-                            next_serial,
-                            &timeout_walk,
-                            &scan_status_walk,
-                        );
-                    });
-                });
-            }
-        }
-    }
+    let timeout_walk = timeout_triggered.clone();
+    let scan_status_walk = scan_status.clone();
+    rayon::spawn(move || {
+        roots.visit(
+            LiveWalk {
+                options: &opts_clone,
+                regex: &re,
+                catch_all: is_catch_all,
+                full_path: false,
+                kind: type_flag,
+                recursive: !opts_clone.no_recurse,
+                serial: root_serial,
+                stop: &timeout_walk,
+                status: &scan_status_walk,
+            },
+            |walk, root| walk.results(root, &tx, needs_metadata),
+        );
+    });
     let highlight_spec = if opts.highlight_match {
         Some(compile_highlight_spec(
             &[(name.regex.clone(), false)],
@@ -381,8 +257,10 @@ pub(crate) fn run_standard(
             rx,
             opts,
             colors,
-            use_style,
-            stdout_is_tty,
+            crate::app::presentation::OutputMode {
+                use_style,
+                stdout_is_tty,
+            },
             highlight_spec.as_ref(),
             &timeout_triggered,
             &scan_status,
@@ -391,6 +269,16 @@ pub(crate) fn run_standard(
     for chunk in rx {
         results.extend(chunk);
     }
+    let mut uncached;
+    let opts = if opts.cache_output
+        && (scan_status.is_incomplete() || timeout_triggered.load(Ordering::Relaxed))
+    {
+        uncached = opts.clone();
+        uncached.cache_output = false;
+        &uncached
+    } else {
+        opts
+    };
     Ok(SearchRun {
         lines: final_transform(
             results,
@@ -400,7 +288,7 @@ pub(crate) fn run_standard(
             colors,
             cache,
             highlight_spec.as_ref(),
-        ),
+        )?,
         timed_out: timeout_triggered.load(Ordering::Relaxed),
         incomplete: scan_status.is_incomplete(),
     })
@@ -410,8 +298,10 @@ fn stream_rendered_results(
     batches: Receiver<Vec<SearchResult>>,
     opts: &Options,
     colors: &ColorSpec,
-    use_style: bool,
-    stdout_is_tty: bool,
+    super::presentation::OutputMode {
+        use_style,
+        stdout_is_tty,
+    }: super::presentation::OutputMode,
     highlight: Option<&super::model::HighlightSpec>,
     stop: &AtomicBool,
     status: &LiveScanStatus,
@@ -419,7 +309,7 @@ fn stream_rendered_results(
     let stdout = io::stdout();
     let mut output = StreamingWriter::new(64 * 1024, stdout.lock());
     let mut render_cache = RenderCache::default();
-    let mut cache_state = opts.cache_output.then(init_raw_cache_state).flatten();
+    let mut cache_state = init_raw_cache_state(opts)?;
     let mut context = RenderContext {
         use_style,
         add_decorator: stdout_is_tty || opts.classify,
@@ -436,7 +326,7 @@ fn stream_rendered_results(
     while let Some(batch) = output.next_batch(&batches).map_err(|e| e.to_string())? {
         for row in batch {
             if let Some(state) = cache_state.as_mut() {
-                cache_raw_record_path(&row.path, row.is_dir, row.path_encoded, state);
+                cache_raw_record_path(&row.path, row.is_dir, row.path_encoded, state)?;
             }
             if limited {
                 continue;
@@ -455,8 +345,13 @@ fn stream_rendered_results(
         output.flush_if_due().map_err(|e| e.to_string())?;
     }
     output.flush().map_err(|e| e.to_string())?;
-    if let Some(state) = cache_state {
-        let _ = state.cache.finish();
+    if let Some(state) =
+        cache_state.filter(|_| !status.is_incomplete() && !stop.load(Ordering::Relaxed))
+    {
+        state
+            .cache
+            .finish()
+            .map_err(|e| format!("unearth: cannot publish raw path cache: {e}"))?;
     }
     Ok(SearchRun {
         lines: Vec::new(),
@@ -516,6 +411,7 @@ pub(crate) fn run_contains_all(
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if compiled_regexes.len() == 1
+        && !opts.force_full
         && super::plain::eligible(opts, use_style)
         && spec.root.symlink_metadata().is_ok_and(|m| m.is_dir())
     {
@@ -523,7 +419,7 @@ pub(crate) fn run_contains_all(
     }
     let root_serial = initialize_search_workers(opts, Some(&spec));
     let first_re = compiled_regexes[0].clone();
-    let is_catch_all = regexes[0] == ".*" || regexes[0] == "^.*$";
+    let is_catch_all = matches!(regexes[0].as_str(), ".*" | "^.*$" | "(?s:.*)" | "^(?s:.*)$");
     let needs_metadata = opts.long_format
         || opts.classify
         || stdout_is_tty
@@ -535,33 +431,27 @@ pub(crate) fn run_contains_all(
     let timeout_walk = timeout_triggered.clone();
     let scan_status_walk = scan_status.clone();
     rayon::spawn(move || {
-        walk_rayon_worker(
-            root,
-            &first_re,
-            is_catch_all,
-            &tx,
-            &opts_clone,
-            type_flag,
-            opts_clone.force_full,
-            false,
-            needs_metadata,
-            root_serial,
-            &timeout_walk,
-            &scan_status_walk,
-        )
+        LiveWalk {
+            options: &opts_clone,
+            regex: &first_re,
+            catch_all: is_catch_all,
+            full_path: opts_clone.force_full,
+            kind: type_flag,
+            recursive: !opts_clone.no_recurse,
+            serial: root_serial,
+            stop: &timeout_walk,
+            status: &scan_status_walk,
+        }
+        .results(root, &tx, needs_metadata);
     });
 
     let mut rows = Vec::new();
     for chunk in rx {
         for row in chunk {
-            let base = row
-                .path
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or("");
+            let text = super::presentation::path_text(&row.path, row.path_encoded, false);
+            let base = text.trim_end_matches('/').rsplit('/').next().unwrap_or("");
             let matches = if opts.force_full {
-                compiled_regexes.iter().all(|re| re.is_match(&row.path))
+                compiled_regexes.iter().all(|re| re.is_match(&text))
                     && (regexes.len() == 1 || compiled_regexes.iter().any(|re| re.is_match(base)))
             } else {
                 compiled_regexes.iter().all(|re| re.is_match(base))
@@ -588,6 +478,16 @@ pub(crate) fn run_contains_all(
         None
     };
 
+    let mut uncached;
+    let opts = if opts.cache_output
+        && (scan_status.is_incomplete() || timeout_triggered.load(Ordering::Relaxed))
+    {
+        uncached = opts.clone();
+        uncached.cache_output = false;
+        &uncached
+    } else {
+        opts
+    };
     Ok(SearchRun {
         lines: final_transform(
             rows,
@@ -597,7 +497,7 @@ pub(crate) fn run_contains_all(
             colors,
             cache,
             highlight_spec.as_ref(),
-        ),
+        )?,
         timed_out: timeout_triggered.load(Ordering::Relaxed),
         incomplete: scan_status.is_incomplete(),
     })
@@ -659,21 +559,28 @@ pub(crate) fn run_full(
     let _timeout_guard = TimeoutGuard::new(opts.timeout_dur, timeout_triggered.clone());
     let (tx, rx) = bounded::<Vec<SearchResult>>(64);
     let opts_clone = opts.clone();
-    let is_catch_all = pattern_specs[0].0 == ".*" || pattern_specs[0].0 == "^.*$";
+    let is_catch_all = matches!(
+        pattern_specs[0].0.as_str(),
+        ".*" | "^.*$" | "(?s:.*)" | "^(?s:.*)$"
+    );
     let first_full_path_match = pattern_specs[0].1;
-    let prune_matched_dir_subtrees = false;
     let timeout_walk = timeout_triggered.clone();
     let scan_status_walk = scan_status.clone();
     rayon::spawn(move || {
-        walk_rayon_worker(
+        LiveWalk {
+            options: &opts_clone,
+            regex: &re,
+            catch_all: is_catch_all,
+            full_path: first_full_path_match,
+            kind: type_flag,
+            recursive: !opts_clone.no_recurse,
+            serial: root_serial,
+            stop: &timeout_walk,
+            status: &scan_status_walk,
+        }
+        .results(
             PathBuf::from(search_root),
-            &re,
-            is_catch_all,
             &tx,
-            &opts_clone,
-            type_flag,
-            first_full_path_match,
-            prune_matched_dir_subtrees,
             opts_clone.long_format
                 || matches!(
                     opts_clone.sort_field,
@@ -681,9 +588,6 @@ pub(crate) fn run_full(
                 )
                 || opts_clone.sizes
                 || opts_clone.classify,
-            root_serial,
-            &timeout_walk,
-            &scan_status_walk,
         );
     });
     // Full-path searches with plain output do not need a result buffer. Stream
@@ -698,60 +602,22 @@ pub(crate) fn run_full(
         && !opts.snapshot_refresh
         && !opts.absolute_paths;
     if stream_full {
-        let stdout = io::stdout();
-        let mut output = StreamingWriter::new(128 * 1024, stdout.lock());
-        let mut cache_state = if opts.cache_output {
-            init_raw_cache_state()
-        } else {
-            None
-        };
-        let highlight_spec = if opts.highlight_match {
-            Some(compile_highlight_spec(&pattern_specs, opts.case_sensitive)?)
-        } else {
-            None
-        };
-        let mut render_cache = RenderCache::default();
-        let mut render_context = RenderContext {
-            use_style,
-            add_decorator: opts.classify,
-            colors,
+        let highlight = opts
+            .highlight_match
+            .then(|| compile_highlight_spec(&pattern_specs, opts.case_sensitive))
+            .transpose()?;
+        return stream_rendered_results(
+            rx,
             opts,
-            highlight: highlight_spec.as_ref(),
-            cache: &mut render_cache,
-        };
-        let mut emitted = 0usize;
-        let mut stopped_by_limit = false;
-        while let Some(chunk) = output.next_batch(&rx).map_err(|e| e.to_string())? {
-            for item in chunk {
-                if opts.limit.is_some_and(|limit| emitted >= limit) {
-                    continue;
-                }
-                if let Some(state) = cache_state.as_mut() {
-                    cache_raw_record_path(&item.path, item.is_dir, item.path_encoded, state);
-                }
-                let display = render_styled_path(&item, &mut render_context);
-                output
-                    .write_all(display.as_bytes())
-                    .and_then(|_| output.write_all(b"\n"))
-                    .map_err(|e| e.to_string())?;
-                output.finish_row().map_err(|e| e.to_string())?;
-                emitted += 1;
-                if opts.limit.is_some_and(|limit| emitted >= limit) {
-                    timeout_triggered.store(true, Ordering::Relaxed);
-                    stopped_by_limit = true;
-                }
-            }
-            output.flush_if_due().map_err(|e| e.to_string())?;
-        }
-        if let Some(state) = cache_state {
-            let _ = state.cache.finish();
-        }
-        output.flush().map_err(|e| e.to_string())?;
-        return Ok(SearchRun {
-            lines: Vec::new(),
-            timed_out: timeout_triggered.load(Ordering::Relaxed) && !stopped_by_limit,
-            incomplete: scan_status.is_incomplete(),
-        });
+            colors,
+            crate::app::presentation::OutputMode {
+                use_style,
+                stdout_is_tty,
+            },
+            highlight.as_ref(),
+            &timeout_triggered,
+            &scan_status,
+        );
     }
     let mut rows = Vec::new();
     for chunk in rx {
@@ -784,6 +650,16 @@ pub(crate) fn run_full(
     } else {
         None
     };
+    let mut uncached;
+    let opts = if opts.cache_output
+        && (scan_status.is_incomplete() || timeout_triggered.load(Ordering::Relaxed))
+    {
+        uncached = opts.clone();
+        uncached.cache_output = false;
+        &uncached
+    } else {
+        opts
+    };
     Ok(SearchRun {
         lines: final_transform(
             rows,
@@ -793,7 +669,7 @@ pub(crate) fn run_full(
             colors,
             cache,
             highlight_spec.as_ref(),
-        ),
+        )?,
         timed_out: timeout_triggered.load(Ordering::Relaxed),
         incomplete: scan_status.is_incomplete(),
     })

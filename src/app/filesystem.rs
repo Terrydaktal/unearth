@@ -1,15 +1,12 @@
-use super::model::{ContainsAllSpec, MountInfo, Options, SearchDirMode, SearchResult, TypeFlag};
+use super::model::{ContainsAllSpec, Options, SearchDirMode, SearchResult, TypeFlag};
 use super::patterns::parse_search_dir;
 use super::presentation::can_stream_rendered;
 use super::scan_status::LiveScanStatus;
 use super::streaming::STREAM_FLUSH_INTERVAL;
-use super::{NTFS_FS_TYPES, ROOT_SIZE_SKIP_TREES};
 use crossbeam_channel::Sender;
-use rayon::prelude::*;
 use regex::Regex;
 use std::env;
 use std::fs;
-use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,28 +19,17 @@ pub(crate) struct PathInfo {
 }
 
 #[derive(Clone)]
-pub(crate) struct SimpleIgnoreRules {
+struct SimpleIgnoreRules {
     matcher: fsx::ignore::IgnoreMatcher,
     root: PathBuf,
 }
 
-pub(crate) fn load_simple_ignore_rules(dir: &Path) -> SimpleIgnoreRules {
+fn load_simple_ignore_rules(dir: &Path) -> SimpleIgnoreRules {
     let root = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let matcher = fsx::ignore::IgnoreMatcher::from_search_root(&root)
         .expect("fsx ignore matcher construction cannot fail");
     SimpleIgnoreRules { matcher, root }
 }
-
-pub(crate) fn is_simple_ignored_name(path: &Path, is_dir: bool, rules: &SimpleIgnoreRules) -> bool {
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        rules.root.join(path)
-    };
-    rules.matcher.is_ignored(&path, is_dir)
-}
-
-type VisitedDirs = Option<Arc<Vec<PathBuf>>>;
 
 /// Preserve large throughput batches without holding sparse matches until the
 /// directory is exhausted. A root shares its first-publication marker with all
@@ -127,569 +113,217 @@ impl<'a, T> MatchBatch<'a, T> {
     }
 }
 
-fn enter_directory(path: &Path, follow_links: bool, visited: &VisitedDirs) -> (bool, VisitedDirs) {
-    if !follow_links {
-        return (true, None);
-    }
-    let Ok(canonical) = fs::canonicalize(path) else {
-        return (true, visited.clone());
-    };
-    if visited
-        .as_ref()
-        .is_some_and(|paths| paths.iter().any(|seen| seen == &canonical))
-    {
-        return (false, visited.clone());
-    }
-    let mut next = visited.as_deref().map_or_else(Vec::new, ToOwned::to_owned);
-    next.push(canonical);
-    (true, Some(Arc::new(next)))
+struct Ancestor {
+    identity: (u64, u64),
+    parent: Option<Arc<Ancestor>>,
+}
+struct Directory {
+    path: PathBuf,
+    parent: Option<Arc<Ancestor>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn walk_fast(
-    dir: PathBuf,
-    re: &Regex,
-    is_catch_all: bool,
-    tx: &Sender<Vec<PathInfo>>,
-    visible_only: bool,
-    respect_ignore: bool,
-    no_recurse: bool,
-    follow_links: bool,
-    type_flag: Option<TypeFlag>,
-    full_path_match: bool,
-    serial_subtree: bool,
-    threads_explicit: bool,
-    timeout_flag: &Arc<AtomicBool>,
-    scan_status: &LiveScanStatus,
-) {
-    let visited = None;
-    let first_match = AtomicBool::new(false);
-    walk_fast_inner(
-        dir,
-        re,
-        is_catch_all,
-        tx,
-        visible_only,
-        respect_ignore,
-        no_recurse,
-        follow_links,
-        type_flag,
-        full_path_match,
-        serial_subtree,
-        threads_explicit,
-        timeout_flag,
-        scan_status,
-        None,
-        visited,
-        &first_match,
-    );
+pub(crate) struct LiveWalk<'a> {
+    pub(crate) options: &'a Options,
+    pub(crate) regex: &'a Regex,
+    pub(crate) catch_all: bool,
+    pub(crate) full_path: bool,
+    pub(crate) kind: Option<TypeFlag>,
+    pub(crate) recursive: bool,
+    pub(crate) serial: bool,
+    pub(crate) stop: &'a AtomicBool,
+    pub(crate) status: &'a LiveScanStatus,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_fast_inner(
-    dir: PathBuf,
-    re: &Regex,
-    is_catch_all: bool,
-    tx: &Sender<Vec<PathInfo>>,
-    visible_only: bool,
-    respect_ignore: bool,
-    no_recurse: bool,
-    follow_links: bool,
-    type_flag: Option<TypeFlag>,
-    full_path_match: bool,
-    serial_subtree: bool,
-    threads_explicit: bool,
-    timeout_flag: &Arc<AtomicBool>,
-    scan_status: &LiveScanStatus,
-    inherited_ignore: Option<Arc<SimpleIgnoreRules>>,
-    visited: VisitedDirs,
-    first_match: &AtomicBool,
-) {
-    if timeout_flag.load(Ordering::Relaxed) {
-        return;
-    }
-    let (should_enter, visited) = enter_directory(&dir, follow_links, &visited);
-    if !should_enter {
-        return;
-    }
-    let Ok(read_dir) = fs::read_dir(&dir) else {
-        scan_status.record_error();
-        return;
-    };
-    let ignore_rules = if respect_ignore {
-        Some(inherited_ignore.unwrap_or_else(|| Arc::new(load_simple_ignore_rules(&dir))))
-    } else {
-        None
-    };
-    let mut subdirs = Vec::new();
-    let mut local_buf = MatchBatch::new(tx, 512, Some(first_match));
-    for (entry_index, entry_res) in read_dir.enumerate() {
-        // Check before filters and their early continues as sparse matches can
-        // otherwise remain hidden while subsequent entries do not match.
-        if !local_buf.flush_due() {
-            return;
-        }
-        // A single directory may contain millions of entries. Do not defer
-        // cancellation until all of it has been collected for recursion.
-        if entry_index % 64 == 0 && timeout_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        let Ok(entry) = entry_res else {
-            scan_status.record_error();
-            continue;
-        };
-        let name = entry.file_name();
-        let name_bytes = name.as_bytes();
-        if visible_only && name_bytes.starts_with(b".") {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            scan_status.record_error();
-            continue;
-        };
-        let mut path = if respect_ignore || (file_type.is_symlink() && follow_links) {
-            Some(entry.path())
-        } else {
-            None
-        };
-        let is_symlink = file_type.is_symlink();
-        let mut is_dir = file_type.is_dir();
-        if is_symlink && follow_links {
-            if let Ok(meta) = fs::metadata(path.as_ref().expect("symlink path initialized")) {
-                if meta.is_dir() {
-                    is_dir = true;
-                }
-            }
-        }
-        if let Some(rules) = &ignore_rules {
-            let path_ref = path.get_or_insert_with(|| entry.path());
-            if is_simple_ignored_name(path_ref, is_dir, rules) {
-                continue;
-            }
-        }
-        let skip_type = match type_flag {
-            Some(TypeFlag::File) => is_dir,
-            Some(TypeFlag::Dir) => !is_dir,
-            None => false,
-        };
-        if !skip_type {
-            let is_match = if is_catch_all {
-                true
-            } else if full_path_match {
-                let path_ref = path.get_or_insert_with(|| entry.path());
-                re.is_match(path_ref.to_string_lossy().as_ref())
-            } else {
-                re.is_match(name.to_string_lossy().as_ref())
-            };
-            if is_match {
-                let path_ref = path.get_or_insert_with(|| entry.path());
-                if !local_buf.push(PathInfo {
-                    path: path_ref.clone(),
-                    is_dir,
-                }) {
-                    return;
-                }
-            }
-        }
-        if is_dir
-            && !no_recurse
-            && !(dir.as_os_str().as_bytes() == b"/"
-                && (name_bytes == b"proc"
-                    || name_bytes == b"sys"
-                    || name_bytes == b"dev"
-                    || name_bytes == b"run"))
-        {
-            if is_symlink && !follow_links {
-                continue;
-            }
-            subdirs.push(path.unwrap_or_else(|| entry.path()));
-        }
-    }
-    if !local_buf.flush() {
-        return;
-    }
-    if timeout_flag.load(Ordering::Relaxed) {
-        return;
-    }
-    if serial_subtree {
-        for subdir in subdirs {
-            walk_fast_inner(
-                subdir,
-                re,
-                is_catch_all,
-                tx,
-                visible_only,
-                respect_ignore,
-                no_recurse,
-                follow_links,
-                type_flag,
-                full_path_match,
-                true,
-                threads_explicit,
-                timeout_flag,
-                scan_status,
-                ignore_rules.clone(),
-                visited.clone(),
-                first_match,
-            );
-        }
-    } else {
-        subdirs
-            .into_par_iter()
-            .for_each_with(tx.clone(), |tx_clone, subdir| {
-                let next_serial = !threads_explicit && removable_boundary(&subdir);
-                walk_fast_inner(
-                    subdir,
-                    re,
-                    is_catch_all,
-                    tx_clone,
-                    visible_only,
-                    respect_ignore,
-                    no_recurse,
-                    follow_links,
-                    type_flag,
-                    full_path_match,
-                    next_serial,
-                    threads_explicit,
-                    timeout_flag,
-                    scan_status,
-                    ignore_rules.clone(),
-                    visited.clone(),
-                    first_match,
-                );
-            });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn walk_rayon_worker(
-    dir: PathBuf,
-    re: &Regex,
-    is_catch_all: bool,
-    tx: &Sender<Vec<SearchResult>>,
-    opts: &Options,
-    type_flag: Option<TypeFlag>,
-    full_path_match: bool,
-    prune_matched_dir_subtrees: bool,
-    needs_metadata: bool,
-    serial_subtree: bool,
-    timeout_flag: &Arc<AtomicBool>,
-    scan_status: &LiveScanStatus,
-) {
-    let visited = None;
-    let first_match = AtomicBool::new(false);
-    walk_rayon_worker_inner(
-        dir,
-        re,
-        is_catch_all,
-        tx,
-        opts,
-        type_flag,
-        full_path_match,
-        prune_matched_dir_subtrees,
-        needs_metadata,
-        serial_subtree,
-        timeout_flag,
-        scan_status,
-        None,
-        visited,
-        can_stream_rendered(opts).then_some(&first_match),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_rayon_worker_inner(
-    dir: PathBuf,
-    re: &Regex,
-    is_catch_all: bool,
-    tx: &Sender<Vec<SearchResult>>,
-    opts: &Options,
-    type_flag: Option<TypeFlag>,
-    full_path_match: bool,
-    prune_matched_dir_subtrees: bool,
-    needs_metadata: bool,
-    serial_subtree: bool,
-    timeout_flag: &Arc<AtomicBool>,
-    scan_status: &LiveScanStatus,
-    inherited_ignore: Option<Arc<SimpleIgnoreRules>>,
-    visited: VisitedDirs,
-    first_match: Option<&AtomicBool>,
-) {
-    if timeout_flag.load(Ordering::Relaxed) {
-        return;
-    }
-    let (should_enter, visited) = enter_directory(&dir, opts.follow_links, &visited);
-    if !should_enter {
-        return;
-    }
-    let Ok(read_dir) = fs::read_dir(&dir) else {
-        scan_status.record_error();
-        return;
-    };
-    let ignore_rules = if opts.respect_ignore {
-        Some(inherited_ignore.unwrap_or_else(|| Arc::new(load_simple_ignore_rules(&dir))))
-    } else {
-        None
-    };
-    let mut subdirs = Vec::new();
-    let mut local_buf = MatchBatch::new(tx, 256, first_match);
-    for (entry_index, entry_res) in read_dir.enumerate() {
-        if !local_buf.flush_due() {
-            return;
-        }
-        if entry_index % 64 == 0 && timeout_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        let Ok(entry) = entry_res else {
-            scan_status.record_error();
-            continue;
-        };
-        let name = entry.file_name();
-        let name_lossy = name.to_string_lossy();
-        if opts.visible_only && name_lossy.starts_with('.') {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            scan_status.record_error();
-            continue;
-        };
-        let mut path = if opts.respect_ignore || (file_type.is_symlink() && opts.follow_links) {
-            Some(entry.path())
-        } else {
-            None
-        };
-        let is_symlink = file_type.is_symlink();
-        let mut is_dir = file_type.is_dir();
-        if is_symlink && opts.follow_links {
-            if let Ok(meta) = fs::metadata(path.as_ref().expect("symlink path initialized")) {
-                if meta.is_dir() {
-                    is_dir = true;
-                }
-            }
-        }
-        if let Some(rules) = &ignore_rules {
-            let path_ref = path.get_or_insert_with(|| entry.path());
-            if is_simple_ignored_name(path_ref, is_dir, rules) {
-                continue;
-            }
-        }
-        let skip_type = match type_flag {
-            Some(TypeFlag::File) => is_dir,
-            Some(TypeFlag::Dir) => !is_dir,
-            None => false,
-        };
-        let mut matched_dir_pruned = false;
-        if !skip_type {
-            let is_match = if is_catch_all {
-                true
-            } else if full_path_match {
-                let name_matches = if opts.lossless_paths {
-                    re.is_match(&fsx::encode_lossless_path(Path::new(name.as_os_str())))
-                } else {
-                    re.is_match(name_lossy.as_ref())
-                };
-                name_matches
-                    || if opts.lossless_paths {
-                        let path_ref = path.get_or_insert_with(|| entry.path());
-                        re.is_match(&fsx::encode_lossless_path(path_ref))
-                    } else {
-                        let path_ref = path.get_or_insert_with(|| entry.path());
-                        re.is_match(path_ref.to_string_lossy().as_ref())
-                    }
-            } else if opts.lossless_paths {
-                re.is_match(&fsx::encode_lossless_path(Path::new(name.as_os_str())))
-            } else {
-                re.is_match(name_lossy.as_ref())
-            };
-            if is_match {
-                let path_ref = path.get_or_insert_with(|| entry.path());
-                let mut p_str = if opts.lossless_paths {
-                    fsx::encode_lossless_path(path_ref)
-                } else {
-                    path_ref
-                        .to_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| path_ref.to_string_lossy().into_owned())
-                };
-                if is_dir && !p_str.ends_with('/') {
-                    p_str.push('/');
-                }
-                if !local_buf.push(SearchResult {
-                    path: p_str,
-                    path_encoded: opts.lossless_paths,
-                    is_dir,
-                    is_symlink,
-                    metadata: if needs_metadata {
-                        match fs::symlink_metadata(path_ref) {
-                            Ok(metadata) => Some(metadata),
-                            Err(_) => {
-                                scan_status.record_error();
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    },
-                    indexed_activity_nanos: None,
-                    indexed_size: None,
-                }) {
-                    return;
-                }
-                if is_dir && prune_matched_dir_subtrees {
-                    matched_dir_pruned = true;
-                }
-            }
-        }
-        if is_dir && !opts.no_recurse {
-            if matched_dir_pruned {
-                continue;
-            }
-            if dir.to_str() == Some("/")
-                && (name_lossy == "proc"
-                    || name_lossy == "sys"
-                    || name_lossy == "dev"
-                    || name_lossy == "run")
-            {
-                continue;
-            }
-            if is_symlink && !opts.follow_links {
-                continue;
-            }
-            subdirs.push(path.unwrap_or_else(|| entry.path()));
-        }
-    }
-    if !local_buf.flush() {
-        return;
-    }
-    if timeout_flag.load(Ordering::Relaxed) {
-        return;
-    }
-    if serial_subtree {
-        for subdir in subdirs {
-            walk_rayon_worker_inner(
-                subdir,
-                re,
-                is_catch_all,
-                tx,
-                opts,
-                type_flag,
-                full_path_match,
-                prune_matched_dir_subtrees,
-                needs_metadata,
-                true,
-                timeout_flag,
-                scan_status,
-                ignore_rules.clone(),
-                visited.clone(),
-                first_match,
-            );
-        }
-    } else {
-        subdirs
-            .into_par_iter()
-            .for_each_with(tx.clone(), |tx_clone, subdir| {
-                let next_serial = !opts.threads_explicit && removable_boundary(&subdir);
-                walk_rayon_worker_inner(
-                    subdir,
-                    re,
-                    is_catch_all,
-                    tx_clone,
-                    opts,
-                    type_flag,
-                    full_path_match,
-                    prune_matched_dir_subtrees,
-                    needs_metadata,
-                    next_serial,
-                    timeout_flag,
-                    scan_status,
-                    ignore_rules.clone(),
-                    visited.clone(),
-                    first_match,
-                );
-            });
-    }
-}
-
-pub(crate) fn detect_mount_info(path: &Path) -> Option<MountInfo> {
-    fsx::mount::mount_for_path(path).map(|mount| MountInfo {
-        device: mount.source,
-        mount_point: mount.mount_point,
-        fs_type: mount.filesystem,
-    })
-}
-
-use fsx::ntfs::find_subdir_record as ntfs_find_subdir_record;
-
-pub(crate) fn get_dir_stats_ntfs_mft(path: &Path, count_files: bool) -> io::Result<(u64, u64)> {
-    let canonical_base = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mount = detect_mount_info(&canonical_base)
-        .ok_or_else(|| io::Error::other("mount detection failed"))?;
-    if !NTFS_FS_TYPES.iter().any(|t| mount.fs_type == *t) {
-        return Err(io::Error::other("not ntfs"));
-    }
-    let mut device = fs::File::open(&mount.device)?;
-    let ntfs = ntfs::Ntfs::new(&mut device).map_err(|err| io::Error::other(err.to_string()))?;
-    let root_dir = ntfs
-        .root_directory(&mut device)
-        .map_err(|err| io::Error::other(err.to_string()))?;
-    let root_record = root_dir.file_record_number();
-    let rel_path = canonical_base
-        .strip_prefix(&mount.mount_point)
-        .unwrap_or(Path::new(""));
-    let base_record = ntfs_find_subdir_record(&ntfs, &mut device, root_record, rel_path)
-        .ok_or_else(|| io::Error::other("base directory not found in mft"))?;
-    let stats = fsx::ntfs::scan_subtree(
-        &ntfs,
-        &mut device,
-        base_record,
-        true,
-        fsx::ntfs::Accounting::Logical,
-    );
-    Ok((stats.bytes, if count_files { stats.files } else { 0 }))
-}
-
-pub(crate) fn get_dir_stats_walk(path: &Path, count_files: bool) -> (u64, u64) {
-    let mut bytes = 0u64;
-    let mut files = 0u64;
-    let mut pending = vec![path.to_owned()];
-    while let Some(dir) = pending.pop() {
-        let _ = fsx::scan::walk::read_files(&dir, false, &mut pending, |_, size| {
-            bytes = bytes.saturating_add(size.unwrap_or(0));
-            if count_files {
-                files = files.saturating_add(1);
-            }
+impl LiveWalk<'_> {
+    pub(crate) fn paths(&self, root: PathBuf, sender: &Sender<Vec<PathInfo>>) {
+        self.run(root, sender, 512, true, |path, is_dir, _| PathInfo {
+            path,
+            is_dir,
         });
     }
-    if bytes == u64::MAX || files == u64::MAX {
-        eprintln!("unearth: warning: filesystem aggregate overflowed u64 and was saturated");
-    }
-    (bytes, files)
-}
 
-pub(crate) fn get_dir_stats_native(path: &Path, count_files: bool) -> (u64, u64) {
-    let ntfs_debug = env::var_os("UNEARTH_NTFS_DEBUG").is_some();
-    match get_dir_stats_ntfs_mft(path, count_files) {
-        Ok(stats) => {
-            if ntfs_debug {
-                eprintln!("unearth: NTFS MFT fast path enabled for {}", path.display());
-            }
-            stats
-        }
-        Err(err) => {
-            if ntfs_debug
-                && detect_mount_info(path)
-                    .as_ref()
-                    .map(|m| NTFS_FS_TYPES.iter().any(|t| m.fs_type == *t))
-                    .unwrap_or(false)
-            {
-                eprintln!(
-                    "unearth: NTFS MFT fast path unavailable for {}: {}",
-                    path.display(),
-                    err
-                );
-            }
-            get_dir_stats_walk(path, count_files)
-        }
+    pub(crate) fn results(
+        &self,
+        root: PathBuf,
+        sender: &Sender<Vec<SearchResult>>,
+        needs_metadata: bool,
+    ) {
+        let opts = self.options;
+        self.run(
+            root,
+            sender,
+            256,
+            can_stream_rendered(opts),
+            |path, is_dir, is_symlink| {
+                let encode = opts.lossless_paths || (opts.cache_output && path.to_str().is_none());
+                let metadata = if needs_metadata {
+                    path.symlink_metadata()
+                        .map_err(|_| self.status.record_error())
+                        .ok()
+                } else {
+                    None
+                };
+                let mut text = if encode {
+                    fsx::encode_lossless_path(&path)
+                } else {
+                    path.into_os_string()
+                        .into_string()
+                        .unwrap_or_else(|p| p.to_string_lossy().into_owned())
+                };
+                if is_dir && !text.ends_with('/') {
+                    text.push('/');
+                }
+                SearchResult {
+                    path: text,
+                    path_encoded: encode,
+                    is_dir,
+                    is_symlink,
+                    metadata,
+                    indexed_activity_nanos: None,
+                    indexed_size: None,
+                }
+            },
+        );
+    }
+
+    fn run<T: Send>(
+        &self,
+        root: PathBuf,
+        sender: &Sender<Vec<T>>,
+        capacity: usize,
+        responsive: bool,
+        project: impl Fn(PathBuf, bool, bool) -> T + Sync,
+    ) {
+        use std::os::unix::fs::MetadataExt;
+        let opts = self.options;
+        let rules = opts.respect_ignore.then(|| load_simple_ignore_rules(&root));
+        let first = AtomicBool::new(false);
+        let initial = Directory {
+            path: root.clone(),
+            parent: None,
+        };
+        fsx::discovery::current_tasks(
+            initial,
+            |dir| self.serial || (!opts.threads_explicit && removable_boundary(&dir.path)),
+            |task, stack| {
+                if self.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let dir = &task.path;
+                // Identity is branch-local. Aliases to the same directory can be
+                // requested independently but links to ancestors cannot loop.
+                let parent = if opts.follow_links {
+                    let Ok(meta) = dir.metadata() else {
+                        self.status.record_error();
+                        return;
+                    };
+                    let identity = (meta.dev(), meta.ino());
+                    let mut ancestor = task.parent.as_deref();
+                    while let Some(node) = ancestor {
+                        if identity == node.identity {
+                            return;
+                        }
+                        ancestor = node.parent.as_deref();
+                    }
+                    Some(Arc::new(Ancestor {
+                        identity,
+                        parent: task.parent.clone(),
+                    }))
+                } else {
+                    None
+                };
+                use fsx::scan::{
+                    walk::{read_names, Action},
+                    SymlinkMode,
+                };
+                // An explicit starting path may point at a directory symlink.
+                // Descendants are physical unless following was requested.
+                let links = if opts.follow_links || dir == &root {
+                    SymlinkMode::Follow
+                } else {
+                    SymlinkMode::DoNotFollow
+                };
+                let mut batch = MatchBatch::new(sender, capacity, responsive.then_some(&first));
+                let start = stack.len();
+                let mut index = 0usize;
+                let result = read_names(dir, links, |entry| {
+                    // Always check before filters, even when matches are sparse.
+                    if !batch.flush_due() {
+                        self.stop.store(true, Ordering::Relaxed);
+                        return Ok(Action::Prune);
+                    }
+                    if index.is_multiple_of(64) && self.stop.load(Ordering::Relaxed) {
+                        return Ok(Action::Prune);
+                    }
+                    index += 1;
+                    let name = entry.name;
+                    let bytes = name.as_bytes();
+                    if opts.visible_only && bytes.starts_with(b".") {
+                        return Ok(Action::Skip);
+                    }
+                    let Ok(kind) = entry.resolved_kind() else {
+                        self.status.record_error();
+                        return Ok(Action::Skip);
+                    };
+                    let symlink = kind == fsx::EntryKind::Symlink;
+                    let mut path = None;
+                    let is_dir = kind.is_dir()
+                        || (symlink
+                            && opts.follow_links
+                            && fs::metadata(path.get_or_insert_with(|| entry.path()))
+                                .is_ok_and(|m| m.is_dir()));
+                    if let Some(rules) = &rules {
+                        let file = path.get_or_insert_with(|| entry.path());
+                        let relative = file.strip_prefix(&root).unwrap_or(file);
+                        if rules.matcher.is_ignored(&rules.root.join(relative), is_dir) {
+                            return Ok(Action::Skip);
+                        }
+                    }
+                    let descend = self.recursive && is_dir && !prune_root_child(dir, bytes);
+                    let wanted = match self.kind {
+                        Some(TypeFlag::File) => !is_dir,
+                        Some(TypeFlag::Dir) => is_dir,
+                        None => true,
+                    };
+                    let matches = wanted
+                        && (self.catch_all
+                            || self.regex.is_match(&name.to_string_lossy())
+                            || (self.full_path
+                                && self.regex.is_match(
+                                    &path.get_or_insert_with(|| entry.path()).to_string_lossy(),
+                                )));
+                    if !matches && !descend {
+                        return Ok(Action::Skip);
+                    }
+                    let path = path.unwrap_or_else(|| entry.path());
+                    if !matches {
+                        stack.push(Directory {
+                            path,
+                            parent: parent.clone(),
+                        });
+                        return Ok(Action::Skip);
+                    }
+                    if descend {
+                        stack.push(Directory {
+                            path: path.clone(),
+                            parent: parent.clone(),
+                        });
+                    }
+                    if !batch.push(project(path, is_dir, symlink)) {
+                        self.stop.store(true, Ordering::Relaxed);
+                        return Ok(Action::Prune);
+                    }
+                    Ok(Action::Visit)
+                });
+                if result.is_err() {
+                    self.status.record_error();
+                }
+                stack[start..].reverse();
+                if !batch.flush() {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+            },
+        );
     }
 }
 
@@ -705,11 +339,25 @@ pub(crate) fn normalize_dir_key(path: &str) -> String {
     }
 }
 
+fn volatile_name(name: &[u8]) -> bool {
+    matches!(name, b"proc" | b"sys" | b"dev" | b"run")
+}
+
+pub(crate) fn prune_root_child(parent: &Path, name: &[u8]) -> bool {
+    parent.as_os_str().as_bytes() == b"/" && volatile_name(name)
+}
+
+pub(crate) fn volatile_tree(path: &Path) -> bool {
+    path.as_os_str()
+        .as_bytes()
+        .strip_prefix(b"/")
+        .and_then(|suffix| suffix.split(|&b| b == b'/').next())
+        .is_some_and(volatile_name)
+}
+
 pub(crate) fn should_skip_root_size_tree(path: &str) -> bool {
-    let normalized = normalize_dir_key(path);
-    ROOT_SIZE_SKIP_TREES
-        .iter()
-        .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{}/", prefix)))
+    let path = fsx::path::normalize_lexical(Path::new(path));
+    volatile_tree(&path) || path.starts_with("/mnt") || path.starts_with("/media")
 }
 
 // A search from / may span removable drives. Keep that boundary cheap:
@@ -726,6 +374,7 @@ pub(crate) fn root_prefers_single_thread(path: &Path) -> bool {
             && (path.starts_with("/storage") || path.starts_with("/mnt")))
 }
 
+#[cfg(feature = "index")]
 pub(crate) fn scan_threads_for_root(opts: &Options, root: &Path, default: usize) -> usize {
     root_threads(opts, root, |kind| kind.scan_threads(default))
 }
@@ -826,7 +475,7 @@ pub(crate) fn initialize_search_workers(
 fn live_worker_limits_follow_storage_and_cpu_budget() {
     use fsx::storage::StorageKind::*;
     for default in [8, 12] {
-        assert_eq!(live_workers(Nvme, default, 32), 16);
+        assert_eq!(live_workers(Nvme, default, 32), 12);
         assert_eq!(live_workers(Nvme, default, 4), 4);
         assert_eq!(live_workers(Ssd, default, 32), 8);
         assert_eq!(live_workers(Hdd, default, 32), 1);
@@ -932,7 +581,7 @@ mod match_batch_tests {
 
 #[cfg(test)]
 mod cancellation_tests {
-    use super::{walk_fast, walk_rayon_worker};
+    use super::LiveWalk;
     use crate::app::{cli::parse_args_from, scan_status::LiveScanStatus};
     use crossbeam_channel::{bounded, Receiver, RecvTimeoutError};
     use regex::Regex;
@@ -981,22 +630,19 @@ mod cancellation_tests {
         let stop_worker = stop.clone();
         let (sender, receiver) = bounded(1);
         let worker = std::thread::spawn(move || {
-            walk_fast(
-                root,
-                &Regex::new(".*").unwrap(),
-                true,
-                &sender,
-                false,
-                false,
-                false,
-                false,
-                None,
-                false,
-                true,
-                false,
-                &stop_worker,
-                &LiveScanStatus::default(),
-            );
+            let options = parse_args_from(["--live".into(), "*".into()]).unwrap();
+            LiveWalk {
+                options: &options,
+                regex: &Regex::new(".*").unwrap(),
+                catch_all: true,
+                full_path: false,
+                kind: None,
+                recursive: true,
+                serial: true,
+                stop: &stop_worker,
+                status: &LiveScanStatus::default(),
+            }
+            .paths(root, &sender);
         });
         assert!(cancel_after_first_batch(receiver, stop, worker) <= 1024);
 
@@ -1006,20 +652,18 @@ mod cancellation_tests {
         let (sender, receiver) = bounded(1);
         let worker = std::thread::spawn(move || {
             let options = parse_args_from(["--live".into(), "*".into()]).unwrap();
-            walk_rayon_worker(
-                root,
-                &Regex::new(".*").unwrap(),
-                true,
-                &sender,
-                &options,
-                None,
-                false,
-                false,
-                false,
-                true,
-                &stop_worker,
-                &LiveScanStatus::default(),
-            );
+            LiveWalk {
+                options: &options,
+                regex: &Regex::new(".*").unwrap(),
+                catch_all: true,
+                full_path: false,
+                kind: None,
+                recursive: true,
+                serial: true,
+                stop: &stop_worker,
+                status: &LiveScanStatus::default(),
+            }
+            .results(root, &sender, false);
         });
         assert!(cancel_after_first_batch(receiver, stop, worker) <= 512);
     }

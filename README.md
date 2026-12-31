@@ -38,18 +38,20 @@ to give them the same stamp. `--version` and the ELF record name the executable;
 `src/app.rs` is the small composition root. The responsibility boundaries are:
 
 - `src/app/model.rs`: shared data types and time conversion helpers.
-- `src/app/cli.rs`: argument parsing, help text, and binary entry-point dispatch.
+- `src/app/cli.rs` and `cli/`: argument parsing, help text, and binary entry-point dispatch.
 - `src/app/patterns.rs`: wildcard, regex, quote, and implicit-path parsing.
-- `src/app/filesystem.rs`: recursive walking, mount detection, NTFS sizing, and thread policy.
-- `src/app/presentation.rs`: sizes, sorting, colors, hyperlinks, highlighting, and output transforms.
+- `src/app/filesystem.rs`: live match policy, directory scheduling and worker limits.
+- `src/app/aggregate.rs`: overlapping directory totals and routing between checked NTFS and live scans.
+- `src/app/presentation.rs` and `presentation/`: sizes, sorting, colors, hyperlinks, highlighting, and output transforms.
 - `src/app/search.rs`: live filesystem search orchestration.
 - `src/app/streaming.rs`: first-result publication and bounded-latency batched output.
-- `src/app/index/storage.rs`: SQLite, pooled-path storage, manifests, and sidecars.
-- `src/app/index/refresh.rs`: scans, fingerprints, diffs, refreshes, and purge operations.
-- `src/app/index/query.rs`: indexed/recent queries and result streaming.
-- `src/app/index/protocol.rs`: the private `fsxd` Unix-socket protocol.
+- `src/app/index/storage.rs` and `storage/`: database connections, schema, manifests and diagnostics.
+- `src/app/index/refresh.rs` and `refresh/`: transactions, discovery, fingerprints, diffs, sidecars, path rules and purges.
+- `src/app/index/query.rs` and `query/`: indexed searches, recursive totals and a common local/socket recent-row iterator.
+- `src/app/index/protocol.rs` and `protocol/`: the private `fsxd` Unix-socket protocol.
 - `src/app/index/snapshot.rs`: the legacy per-query snapshot cache compatibility layer.
-- `src/app/watcher.rs`: the feature-gated fanotify/inotify event state machine and metrics.
+- `src/app/watcher.rs` and `watcher/`: coordination, backend events, ownership, queues, mutations and metrics.
+- `src/app/index/query_lock.rs`: advisory locks for refresh workers and query servers. A `.lock` file may remain when idle; its presence alone never indicates a busy worker.
 - `tests/live_watcher.sh`: temporary-tree integration and event-flood test for live updates.
 - `tests/live_no_index.sh`: verifies the SQLite-free release client searches a
   private tree without creating cache files or accepting index requests.
@@ -62,7 +64,8 @@ The default client does not compile the watcher subsystem. `fsxd` is built with 
 `watcher` feature and owns the shared fsx live index.
 
 Unearth consumes the shared `fsx` crate for terminal escaping, file-URI encoding, compact size
-formatting, and canonical lexical directory keys. Unearth retains search policy, LS_COLORS
+formatting, canonical lexical directory keys, storage detection, traversal primitives,
+aggregate accounting, owner validation and private locks. Unearth retains search policy, LS_COLORS
 precedence, SQLite schema, snapshot formats, and watcher state-machine behavior locally.
 
 Filesystem paths stored in SQLite use fsx's lossless UTF-8 representation: literal percent signs
@@ -138,8 +141,9 @@ run under a supervisor such as the user service in `systemd/fsxd.service`. The c
 `unearthd` binary and legacy `unearth --watch ...` form remain accepted.
 
 The schema maintains direct allocated-size and file/directory counts per pooled
-directory with SQLite entry triggers. It also stores device/inode identity only
-for entries whose link count exceeds one. Shared fsx consumers can therefore
+directory with SQLite entry triggers. It stores device and inode identity even
+for single-link files, so an event creating a second name can find the first.
+Shared fsx consumers can therefore
 aggregate directory rows instead of every entry and still reproduce live
 hardlink-deduplication semantics. Schema upgrades backfill direct statistics
 once; fsxd populates inode completeness during its next initial refresh.
@@ -158,6 +162,21 @@ lost. It prefers fanotify file-handle events when the kernel permits filesystem 
 required permission or filesystem support it falls back to recursive inotify. Inotify needs one
 watch per directory, so very large trees may require a higher `fs.inotify.max_user_watches` value;
 fanotify avoids that per-directory watch cost.
+
+For known hardlinks with names outside the watched root, size queries check
+one representative per affected inode and fall back to a live walk if its
+metadata changed. Inotify cannot tell a directory that a new link to one of
+its files appeared elsewhere. To catch those changes without rescanning every
+file on each listing, fsxd also watches up to 8,192 file names or 1/64 of
+`fs.inotify.max_user_watches`, whichever is smaller. Directory watches take
+priority and can reclaim the whole extra budget.
+
+If a previously single-link file has no such watch, creating and writing
+through a new link **outside** the watched tree can leave its indexed size
+stale until another event or reconciliation. Use `unearth --live --sizes '*'`
+when this matters, or point Tree/Twig at a nonexistent database for a live
+listing (for example, `FSX_INDEX_DB=/dev/null/unused twig -laS`). A large
+tree does not, by itself, disable indexed listings.
 
 The privileged fanotify path requires the kernel capabilities needed for filesystem marks and
 `open_by_handle_at` (`CAP_SYS_ADMIN` and, on kernels that enforce it, `CAP_DAC_READ_SEARCH`). A
@@ -201,7 +220,8 @@ captures can contain private paths and values. No elevation is attempted.
 The release CLI contracts live in `tests/output_contract/`. After a release
 build, run `python3 -m unittest discover -v -s tests/output_contract`.
 Set `UNEARTH_BIN` to select a specific artifact. For SQLite-free builds,
-select `-p 'test_unearth*.py'` (21 live cases); the full suite also checks
+run `python3 -m unittest discover -s tests/output_contract -p 'test_unearth*.py'`
+and repeat with `-p 'test_plain_live.py'`. The indexed suite also checks
 index record framing and fallback when a watcher becomes dirty mid-query.
 Linux, Python, a C compiler, and PTYs are needed for the streaming/deadline
 fixtures; binutils is used by `tests/artifact_identity.py` for ELF inspection.
@@ -345,12 +365,12 @@ Arguments:
    Starts         | /abc      | "abc*"          | -r "^abc"
    Ends           | abc/      | "*abc"          | -r "abc$"
 
-   The --full flag matches against the full absolute path instead of just
-   the basename.
-   It supports multiple patterns (implicit AND) and prunes redundant
-   child results.
+   With --full, one plain term still matches the basename. Path patterns
+   containing / and regex patterns also check the path. Multiple terms
+   must all match the path and at least one must match the basename.
+   Use --contains-all to allow all terms to match in ancestors.
 
-   Example: unearth --full "src" "main"   # Matches BOTH (hides children)
+   Example: unearth --full "src" "main"   # Matches src/main.rs
    Example: unearth --full "test"         # Returns /path/to/test, but hides
    /path/to/test/file
 
@@ -380,7 +400,8 @@ Options:
       as 1 match for its parent folder. Note: --long does not change --counts
       output.
   --full, -F
-      Match against the full absolute path instead of just the basename.
+      Enable path matching as described above. A single plain name
+      remains a basename search; --recent uses the full path.
   --classify, -C
       Force classifier decorators in output (`/`, `@`, `|`, `=`, `*`) even
       when stdout is not a TTY.
@@ -408,7 +429,8 @@ Options:
       `/proc`, `/sys`, `/run`), size is shown as `-` to avoid expensive
       recursive traversal.
       Recursive directory totals prefer an NTFS MFT fast path on ntfs/ntfs3/
-      fuseblk and fall back to jwalk automatically when unavailable.
+      fuseblk for disjoint requests. Overlapping requests and unavailable or
+      incomplete MFT reads use the shared live scanner.
       Set UNEARTH_NTFS_DEBUG=1 to print fast-path status.
       Symlinked directories are not traversed.
   --contains-all
@@ -453,7 +475,7 @@ Options:
   --threads N
       Override scan workers for live searches and index maintenance.
       Use a positive integer. Live scans default to one worker on HDDs,
-      up to eight on SSDs and up to sixteen on NVMe. Unknown removable
+      up to eight on SSDs and up to twelve on NVMe. Unknown removable
       storage under /media and Android shared storage retain the serial
       fallback. Index maintenance uses up to eight workers by default
       (up to sixteen for recent queries).
@@ -523,7 +545,8 @@ Options:
       canonicalized; missing roots are normalized lexically, so stale rows can
       be removed after a drive is disconnected.
   --timeout N
-      Optional live filesystem search deadline. Default: no timeout.
+      Optional foreground search deadline, including indexed searches.
+      Default: no timeout.
       Examples: --timeout 10, --timeout 10s, --timeout 2m
       An explicit --timeout 0 expires immediately; it does not mean unlimited.
       Ctrl+C terminates a foreground search without waiting for a deadline.

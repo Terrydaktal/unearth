@@ -93,8 +93,7 @@ fn display_sizes_are_populated_only_after_name_or_date_top_k_selection() {
             let lines = presentation::final_transform_with_dirsizes(
                 items,
                 &opts,
-                false,
-                false,
+                presentation::OutputMode::default(),
                 &colors,
                 &mut DirStatsCache::default(),
                 None,
@@ -112,7 +111,8 @@ fn display_sizes_are_populated_only_after_name_or_date_top_k_selection() {
                         );
                     }
                 },
-            );
+            )
+            .unwrap();
             assert_eq!(
                 populated,
                 if field == SortField::Size {
@@ -372,7 +372,8 @@ fn explicit_sort_top_k_and_reverse_keep_the_same_output_without_preliminary_sort
                 &presentation::default_color_spec(),
                 &mut DirStatsCache::default(),
                 None,
-            );
+            )
+            .unwrap();
             let mut expected = expected.map(str::to_owned).to_vec();
             if reverse {
                 expected.reverse();
@@ -734,6 +735,20 @@ fn root_index_excludes_volatile_system_trees() {
     assert!(!is_root_index_excluded_path("/", "/media"));
     assert!(!is_root_index_excluded_path("/", "/home/lewis"));
     assert!(!is_root_index_excluded_path("/dev", "/dev/null"));
+    for regular in ["/developer", "/process", "/system", "/runtime/file"] {
+        assert!(!is_root_index_excluded_path("/", regular));
+    }
+}
+
+#[test]
+fn missing_index_path_never_climbs_above_the_filesystem_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    let raw = Path::new("/../../..").join(missing.strip_prefix("/").unwrap());
+    assert_eq!(
+        normalize_index_root_path(&raw).unwrap(),
+        normalize_index_dir(&missing)
+    );
 }
 
 #[test]
@@ -745,7 +760,6 @@ fn root_index_excludes_fsx_own_cache() {
         "/home",
         &format!("{cache_key}/index/fsx.db-wal")
     ));
-    assert!(is_root_index_prune_child("/", &cache));
     assert!(!is_root_index_excluded_path(
         "/",
         &format!("{cache_key}-backup")

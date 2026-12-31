@@ -44,13 +44,6 @@ pub(crate) enum SearchDirMode {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct MountInfo {
-    pub(crate) device: PathBuf,
-    pub(crate) mount_point: PathBuf,
-    pub(crate) fs_type: String,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct Options {
     pub(crate) timeout_dur: Option<Duration>,
     pub(crate) timeout_explicit: bool,
@@ -150,14 +143,15 @@ pub(crate) struct DirStats {
 
 #[derive(Default)]
 pub(crate) struct DirStatsCache {
+    pub(crate) incomplete: bool,
     pub(crate) map: HashMap<String, DirStats>,
     pub(crate) bytes_map: HashMap<String, u64>,
 }
 
 pub(crate) struct RawCacheState {
     pub(crate) cache: fsx::path_cache::RawPathCache,
-    pub(crate) seen_dirs: HashSet<String>,
-    pub(crate) seen_files: HashSet<String>,
+    pub(crate) seen_dirs: HashSet<Box<str>>,
+    pub(crate) seen_files: Option<HashSet<Box<str>>>,
 }
 
 pub(crate) fn system_time_to_unix_nanos(value: SystemTime) -> Option<i64> {

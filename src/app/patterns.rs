@@ -2,22 +2,25 @@ use super::model::{ContainsAllSpec, NamePattern, Options, SearchDirMode, TypeFla
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-pub(crate) fn escape_regex_keep_star(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for ch in s.chars() {
-        if "[](){}.^$|+?".contains(ch) {
-            out.push('\\');
+pub(crate) fn to_regex_fragment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'*') => {
+                chars.next();
+                out.push_str(r"\*");
+            }
+            '*' => out.push_str("(?s:.*)"),
+            ch => {
+                if r"\[](){}.^$|+?".contains(ch) {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
         }
-        out.push(ch);
     }
     out
-}
-
-pub(crate) fn to_regex_fragment(s: &str) -> String {
-    let mut x = escape_regex_keep_star(s);
-    x = x.replace(r"\*", "__LITERAL_STAR__");
-    x = x.replace('*', ".*");
-    x.replace("__LITERAL_STAR__", r"\*")
 }
 
 pub(crate) fn wildcard_to_regex(pat: &str) -> String {

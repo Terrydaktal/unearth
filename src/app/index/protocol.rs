@@ -2,37 +2,11 @@
 use super::super::cli::parse_args_from;
 use super::*;
 #[cfg(feature = "watcher")]
-use std::sync::atomic::{AtomicBool, Ordering};
+mod server;
 #[cfg(feature = "watcher")]
-use std::sync::Arc;
+pub(crate) use server::start_query_server;
 
-#[cfg(feature = "watcher")]
-#[path = "query_lock.rs"]
-mod query_lock;
-#[cfg(feature = "watcher")]
-use query_lock::acquire_query_start_lock;
-#[cfg(feature = "watcher")]
-pub(crate) struct QueryServerHandle {
-    stop: Arc<AtomicBool>,
-    socket: PathBuf,
-    lock: PathBuf,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(feature = "watcher")]
-impl Drop for QueryServerHandle {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = UnixStream::connect(&self.socket);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-        let _ = fs::remove_file(&self.socket);
-        let _ = fs::remove_file(&self.lock);
-    }
-}
-
-pub(crate) fn write_query_string(stream: &mut UnixStream, value: &str) -> Result<(), String> {
+pub(crate) fn write_query_string(stream: &mut impl Write, value: &str) -> Result<(), String> {
     let bytes = value.as_bytes();
     let length = u32::try_from(bytes.len()).map_err(|_| "query string is too long".to_string())?;
     stream
@@ -59,6 +33,8 @@ pub(crate) fn write_query_request(
     root: &Path,
     terms: &[String],
 ) -> Result<(), String> {
+    let mut buffered = BufWriter::with_capacity(4096, stream);
+    let stream = &mut buffered;
     let mut flags = 0u8;
     if opts.force_full {
         flags |= 1;
@@ -78,8 +54,20 @@ pub(crate) fn write_query_request(
     if opts.recent_limit.is_some() {
         flags |= 1 << 5;
     }
-    if opts.limit.is_some() {
+    if opts.limit.is_some()
+        && !opts.cache_output
+        && opts.recent_limit.is_none()
+        && opts.sort_field.is_none()
+        && !opts.reverse
+        && !opts.counts
+        && !opts.sizes
+        && !opts.long_format
+        && super::super::presentation::can_stream_rendered(opts)
+    {
         flags |= 1 << 6;
+    }
+    if opts.contains_all {
+        flags |= 1 << 7;
     }
     stream
         .write_all(QUERY_PROTOCOL_MAGIC)
@@ -120,7 +108,7 @@ pub(crate) fn write_query_request(
     for term in terms {
         write_query_string(stream, term)?;
     }
-    Ok(())
+    stream.flush().map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "watcher")]
@@ -132,9 +120,6 @@ pub(crate) fn read_query_request(reader: &mut BufReader<UnixStream>) -> Result<O
     }
     let mut flags = [0u8; 1];
     reader.read_exact(&mut flags).map_err(|e| e.to_string())?;
-    if flags[0] & !0x7f != 0 {
-        return Err("invalid unearth query flags".to_string());
-    }
     let mut recent_limit = [0u8; 8];
     reader
         .read_exact(&mut recent_limit)
@@ -220,8 +205,6 @@ pub(crate) fn read_query_request(reader: &mut BufReader<UnixStream>) -> Result<O
     if flags[0] & (1 << 4) != 0 {
         args.push("--hidden".to_string());
     }
-    args.extend(terms);
-    args.push(root);
     if flags[0] & (1 << 6) != 0 {
         let limit = usize::try_from(limit).map_err(|_| "limit is too large".to_string())?;
         if limit == 0 {
@@ -229,7 +212,19 @@ pub(crate) fn read_query_request(reader: &mut BufReader<UnixStream>) -> Result<O
         }
         args.extend(["--limit".to_string(), limit.to_string()]);
     }
-    parse_args_from(args)
+    if flags[0] & (1 << 7) != 0 {
+        args.push("--contains-all".into());
+    }
+    args.push("--".into());
+    args.extend(terms);
+    let root_path = fsx::decode_lossless_path(&root);
+    args.push(root_path.to_string_lossy().into_owned());
+    let mut opts = parse_args_from(args)?;
+    opts.positional_os = opts.positional.iter().map(Into::into).collect();
+    if let Some(raw) = opts.positional_os.last_mut() {
+        *raw = root_path.into_os_string();
+    }
+    Ok(opts)
 }
 
 #[cfg(feature = "watcher")]
@@ -299,157 +294,23 @@ pub(crate) fn handle_query_connection(
         .and_then(|_| stream.write_all(&[0]))
         .map_err(|e| e.to_string())?;
     let mut frame = Vec::with_capacity(256);
-    let result = if opts.recent_limit.is_some() {
-        query_recent_rows(&opts, conn, |result| {
-            write_query_record(&mut stream, &result, &mut frame)
-        })
+    let mut output = super::super::streaming::StreamingWriter::new(32 * 1024, stream);
+    let emit = |result: SearchResult| {
+        write_query_record(&mut output, &result, &mut frame)?;
+        output
+            .finish_row()
+            .and_then(|()| output.flush_if_due())
+            .map_err(|e| e.to_string())
+    };
+    if opts.recent_limit.is_some() {
+        query_recent_rows(&opts, conn, emit)?;
     } else {
-        query_indexed_rows(&opts, None, conn, |result| {
-            write_query_record(&mut stream, &result, &mut frame)
-        })
-    };
-    result?;
-    stream
+        query_indexed_rows(&opts, None, conn, emit)?;
+    }
+    output
         .write_all(&0u32.to_le_bytes())
+        .and_then(|()| output.flush())
         .map_err(|e| e.to_string())
-}
-
-#[cfg(feature = "watcher")]
-fn receive_query_connections(
-    receiver: &crossbeam_channel::Receiver<UnixStream>,
-    stop: &AtomicBool,
-    mut handle: impl FnMut(UnixStream),
-) {
-    while !stop.load(Ordering::Acquire) {
-        let Ok(stream) = receiver.recv() else {
-            break;
-        };
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        handle(stream);
-    }
-}
-
-#[cfg(feature = "watcher")]
-pub(crate) fn query_server_loop(listener: UnixListener, stop: Arc<AtomicBool>) {
-    let (sender, receiver) = crossbeam_channel::bounded::<UnixStream>(64);
-    let workers = (0..4)
-        .filter_map(|index| {
-            let receiver = receiver.clone();
-            let worker_stop = Arc::clone(&stop);
-            std::thread::Builder::new()
-                .name(format!("fsxd-query-{index}"))
-                .spawn(move || {
-                    let conn = match open_index_db_readonly() {
-                        Ok(conn) => conn,
-                        Err(error) => {
-                            eprintln!("fsxd: query worker {index} could not open index: {error}");
-                            return;
-                        }
-                    };
-                    receive_query_connections(&receiver, &worker_stop, |stream| {
-                        if let Err(error) = handle_query_connection(stream, &conn) {
-                            eprintln!("fsxd: query worker {index} request failed: {error}");
-                        }
-                    });
-                })
-                .ok()
-        })
-        .collect::<Vec<_>>();
-    if workers.is_empty() {
-        eprintln!("fsxd: unable to start any query workers");
-        return;
-    }
-    while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if sender.try_send(stream).is_err() {
-                    // Never let an untrusted local client block the accept
-                    // loop or prevent the daemon from observing shutdown.
-                    continue;
-                }
-            }
-            Err(error) => {
-                if !stop.load(Ordering::Acquire) {
-                    eprintln!("fsxd: query socket accept failed: {error}");
-                }
-                break;
-            }
-        }
-    }
-    drop(sender);
-    for worker in workers {
-        let _ = worker.join();
-    }
-}
-
-#[cfg(feature = "watcher")]
-pub(crate) fn start_query_server() -> Result<QueryServerHandle, String> {
-    let socket =
-        query_socket_path().ok_or_else(|| "Could not determine fsx cache dir".to_string())?;
-    if let Some(parent) = socket.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let metadata = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err("fsxd query socket parent is not a real directory".to_string());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if metadata.uid() != unsafe { libc::getuid() } {
-                return Err("fsxd query socket parent is not user-owned".to_string());
-            }
-            if metadata.mode() & 0o077 != 0 {
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-    }
-    let lock = socket.with_file_name(format!(
-        "{}.lock",
-        socket
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("fsxd.sock")
-    ));
-    let lock_guard = acquire_query_start_lock(&lock, &socket)?;
-    let listener = match UnixListener::bind(&socket) {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            if UnixStream::connect(&socket).is_ok() {
-                drop(lock_guard);
-                return Err("another fsxd query server is already running".to_string());
-            }
-            fs::remove_file(&socket).map_err(|e| e.to_string())?;
-            UnixListener::bind(&socket).map_err(|e| e.to_string())?
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    if let Err(error) = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(&socket);
-        drop(lock_guard);
-        return Err(error.to_string());
-    }
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let join = std::thread::Builder::new()
-        .name("fsxd-query".to_string())
-        .spawn(move || query_server_loop(listener, thread_stop))
-        .map_err(|e| {
-            let _ = fs::remove_file(&socket);
-            e.to_string()
-        })?;
-    drop(lock_guard);
-    Ok(QueryServerHandle {
-        stop,
-        socket,
-        lock,
-        join: Some(join),
-    })
 }
 
 pub(crate) fn ensure_index_search_ready(conn: &Connection) -> Result<bool, String> {
@@ -477,7 +338,9 @@ pub(crate) fn ensure_index_search_ready(conn: &Connection) -> Result<bool, Strin
 
 #[cfg(all(test, feature = "watcher"))]
 mod optimization_tests {
+    use super::server::receive_query_connections;
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[derive(Default)]
     struct CountingWriter {

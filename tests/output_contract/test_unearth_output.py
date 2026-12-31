@@ -41,6 +41,33 @@ class UnearthOutputContractTests(unittest.TestCase):
         self.assertEqual(paths, expected, result.plain)
         self.assertNotIn(str(self.fixture.src / ".hidden"), paths)
 
+    def test_live_projections_agree_on_relative_ignores_aliases_and_cycles(self) -> None:
+        root = self.fixture.root / "project"
+        (root / "deep").mkdir(parents=True)
+        (root / ".gitignore").write_text("/skip-needle\n")
+        for leaf in ("skip-needle", ".hidden-needle", "deep/needle"):
+            (root / leaf).write_text("payload")
+        (root / "alias").symlink_to("deep")
+        (root / "deep" / "cycle").symlink_to("..")
+        for threads in ("1", "4"):
+            for extra in ([], ["--sort", "name", "asc"]):
+                for follow in (False, True):
+                    expected = [str(root / "deep/needle")]
+                    options = ["--live", "--ignore", "--color=never", "--threads", threads, *extra]
+                    if follow:
+                        expected.append(str(root / "alias/needle"))
+                        options.append("--follow-links")
+                    with self.subTest(options=options):
+                        result = run_tool("unearth", [*options, "needle", "./project"],
+                                          cwd=self.fixture.root, timeout=5)
+                        self.assertEqual(result.returncode, 0, result.plain)
+                        self.assertCountEqual(result.stdout.splitlines(), expected)
+                        relative = run_tool("unearth", [*options, "--path", "project", "needle"],
+                                            cwd=self.fixture.root, timeout=5)
+                        self.assertEqual(relative.returncode, 0, relative.plain)
+                        self.assertCountEqual(relative.stdout.splitlines(),
+                                              [os.path.relpath(p, self.fixture.root) for p in expected])
+
     def test_streamed_styles_match_buffered_rendering_and_limits(self) -> None:
         for style in (["--color=always"], ["--color=never", "--classify"],
                       ["--color=always", "--classify", "--hyperlink", "--highlight-match"]):
@@ -58,6 +85,23 @@ class UnearthOutputContractTests(unittest.TestCase):
                     self.assertEqual(limited.returncode, 0, limited.plain)
                     self.assertEqual(len(limited.stdout.splitlines()), limit)
                     self.assertNotIn("timed out", limited.stderr)
+
+    def test_raw_names_are_native_and_failed_publication_preserves_previous_pair(self):
+        with tempfile.TemporaryDirectory(prefix="fzf-history-unearthtest_", dir="/tmp") as tmp:
+            cache = Path(tmp)
+            env = {"USER": cache.name.removeprefix("fzf-history-"), "FISH_PID": "4242"}
+            (self.fixture.src / os.fsdecode(b"raw-\xff")).touch()
+            args = ["--live", "--cache-raw", "--limit", "1", "raw-", self.fixture.src]
+            self.assertEqual(run_tool("unearth", args, env=env).returncode,0)
+            paths = [cache / f"universal-last-{kind}-4242" for kind in ("dirs","files")]
+            previous = [path.read_bytes() for path in paths]
+            self.assertIn(b"raw-\xff\n",previous[1])
+            (self.fixture.src / "raw-\nline").touch()
+            for options in [[], ["--sort","name","asc"],["-F"]]:
+                result = run_tool("unearth", [*options,*args],env=env)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn("raw path cache",result.stderr)
+                self.assertEqual(previous,[path.read_bytes() for path in paths])
 
     def test_streamed_raw_cache_keeps_all_matches_when_display_is_limited(self) -> None:
         args = ["--live", "--cache-raw", "--color=always", "--limit", "1", "a", self.fixture.src]

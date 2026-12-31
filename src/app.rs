@@ -53,8 +53,6 @@ fn purge_unused_allocator_pages() {
 fn purge_unused_allocator_pages() {}
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const NTFS_FS_TYPES: [&str; 3] = ["ntfs", "ntfs3", "fuseblk"];
-const ROOT_SIZE_SKIP_TREES: [&str; 6] = ["/mnt", "/media", "/dev", "/proc", "/sys", "/run"];
 const SNAPSHOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 #[cfg(feature = "index")]
 const SNAPSHOT_REFRESH_MIN_AGE: Duration = Duration::from_secs(30);
@@ -66,8 +64,6 @@ const INDEX_INSERT_BATCH_SIZE: usize = 1_000;
 const INDEX_INCREMENTAL_MAX_CHANGES: usize = 100_000;
 #[cfg(feature = "index")]
 const INDEX_INCREMENTAL_CHANGE_DIVISOR: usize = 5;
-#[cfg(feature = "index")]
-const INDEX_REFRESH_LOCK_EMPTY_GRACE: Duration = Duration::from_secs(10);
 #[cfg(feature = "index")]
 use fsx::snapshot::MAGIC as INDEX_SNAPSHOT_MAGIC;
 #[cfg(feature = "index")]

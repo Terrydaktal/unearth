@@ -2,8 +2,9 @@
 
 UNEARTH-STREAM-FIRST and UNEARTH-STREAM-SPARSE exercise the production binary,
 including plain pipes and the coloured/classified/hyperlinked terminal path.
-An external Linux readdir64 shim only orders and pauses our three authentic
-fixture entries. It neither changes the executable nor injects application hooks.
+An external Linux metadata shim pauses two marker symlinks between authentic
+matches. This works with both libc and raw getdents directory readers; neither
+the directory contents nor any metadata result is replaced by the shim.
 """
 
 from __future__ import annotations
@@ -27,9 +28,9 @@ except ImportError:  # unittest discover -s tests/output_contract
     from harness import BINARIES, osc8_links, strip_terminal_controls  # type: ignore
 
 
-READDIR_SHIM = r"""
+LOOKUP_SHIM = r"""
 #define _GNU_SOURCE
-#include <dirent.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
@@ -37,12 +38,10 @@ READDIR_SHIM = r"""
 #include <string.h>
 #include <unistd.h>
 
-static struct dirent64 *(*real_readdir64)(DIR *);
-static const char *fixture;
 static int notify_fd, release_fd;
-static struct dirent64 entries[8];
-static size_t count, position;
-static int loaded;
+static const char *gate2, *gate3;
+static int (*real_statx)(int, const char *, int, unsigned, struct statx *);
+static int (*real_stat64)(const char *, struct stat64 *);
 
 static int descriptor(const char *key) {
     const char *text = getenv(key);
@@ -53,16 +52,13 @@ static int descriptor(const char *key) {
 }
 
 __attribute__((constructor)) static void initialize(void) {
-    real_readdir64 = dlsym(RTLD_NEXT, "readdir64");
-    fixture = getenv("FSX_TEST_STREAM_DIRECTORY");
-    if (!real_readdir64 || !fixture) _exit(91);
+    real_statx = dlsym(RTLD_NEXT, "statx");
+    real_stat64 = dlsym(RTLD_NEXT, "stat64");
+    gate2 = getenv("FSX_TEST_STREAM_GATE2");
+    gate3 = getenv("FSX_TEST_STREAM_GATE3");
+    if (!real_stat64 || !gate2 || !gate3) _exit(91);
     notify_fd = descriptor("FSX_TEST_STREAM_NOTIFY_FD");
     release_fd = descriptor("FSX_TEST_STREAM_RELEASE_FD");
-}
-
-static int compare(const void *left, const void *right) {
-    return strcmp(((const struct dirent64 *)left)->d_name,
-                  ((const struct dirent64 *)right)->d_name);
 }
 
 static void checkpoint(char stage) {
@@ -74,39 +70,28 @@ static void checkpoint(char stage) {
     if (result != 1 || release != stage) _exit(93);
 }
 
-struct dirent64 *readdir64(DIR *directory) {
-    char descriptor_path[64], path[PATH_MAX];
-    int fd = dirfd(directory);
-    /* No stdio calls or filesystem writes occur inside the interposer. */
-    const char prefix[] = "/proc/self/fd/";
-    memcpy(descriptor_path, prefix, sizeof(prefix) - 1);
-    size_t length = sizeof(prefix) - 1;
-    char digits[16];
-    size_t digits_length = 0;
-    if (fd < 0) return real_readdir64(directory);
-    do { digits[digits_length++] = (char)('0' + fd % 10); fd /= 10; } while (fd);
-    while (digits_length) descriptor_path[length++] = digits[--digits_length];
-    descriptor_path[length] = '\0';
-    ssize_t path_length = readlink(descriptor_path, path, sizeof(path) - 1);
-    if (path_length < 0) return real_readdir64(directory);
-    path[path_length] = '\0';
-    if (strcmp(path, fixture)) return real_readdir64(directory);
-    if (!loaded) {
-        struct dirent64 *entry;
-        while ((entry = real_readdir64(directory))) {
-            if (count == 8 || entry->d_reclen > sizeof(entries[0])) _exit(94);
-            memset(&entries[count], 0, sizeof(entries[0]));
-            memcpy(&entries[count++], entry, entry->d_reclen);
-        }
-        if (count != 5) _exit(95); /* '.', '..', and three real needle files. */
-        qsort(entries, count, sizeof(entries[0]), compare);
-        loaded = 1;
+static void before_lookup(const char *path) {
+    if (!path) return;
+    int saved = errno;
+    if (gate2 && !strcmp(path, gate2)) {
+        gate2 = NULL;
+        checkpoint('2');
+    } else if (gate3 && !strcmp(path, gate3)) {
+        gate3 = NULL;
+        checkpoint('3');
     }
-    if (position == count) { errno = 0; return NULL; }
-    struct dirent64 *entry = &entries[position++];
-    if (!strcmp(entry->d_name, "needle-2")) checkpoint('2');
-    if (!strcmp(entry->d_name, "needle-3")) checkpoint('3');
-    return entry;
+    errno = saved;
+}
+
+int statx(int dirfd, const char *path, int flags, unsigned mask, struct statx *buf) {
+    if (!real_statx) { errno = ENOSYS; return -1; }
+    before_lookup(path);
+    return real_statx(dirfd, path, flags, mask, buf);
+}
+
+int stat64(const char *path, struct stat64 *buf) {
+    before_lookup(path);
+    return real_stat64(path, buf);
 }
 """
 
@@ -120,16 +105,16 @@ class UnearthStreamingContractTests(unittest.TestCase):
         if compiler is None:
             raise RuntimeError("sparse live release regressions require the Linux C compiler (cc)")
         directory = Path(cls._build.name)
-        source = directory / "readdir-shim.c"
-        source.write_text(READDIR_SHIM)
-        cls.shim = directory / "readdir-shim.so"
+        source = directory / "lookup-shim.c"
+        source.write_text(LOOKUP_SHIM)
+        cls.shim = directory / "lookup-shim.so"
         result = subprocess.run(
             [compiler, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
              "-o", str(cls.shim), str(source), "-ldl"],
             capture_output=True, text=True, timeout=20,
         )
         if result.returncode:
-            raise RuntimeError(f"could not compile external readdir fixture: {result.stderr}")
+            raise RuntimeError(f"could not compile external lookup fixture: {result.stderr}")
         cls.binary = BINARIES["unearth"]().resolve()
 
     def setUp(self) -> None:
@@ -138,10 +123,26 @@ class UnearthStreamingContractTests(unittest.TestCase):
         self.root = Path(self._temporary.name)
         self.fixture = self.root / "fixture"
         self.fixture.mkdir()
-        self.paths = [self.fixture / f"needle-{number}" for number in range(1, 4)]
-        for path in self.paths:
-            path.write_text("fixture\n")
-            path.chmod(0o755)
+        # Filesystem enumeration need not be lexicographic. Pick an alternating
+        # file/link/file/link/file subsequence from the actual, immutable order.
+        target = self.root / "marker-target"
+        target.write_text("marker")
+        for number in range(64):
+            if number % 2:
+                (self.fixture / f"{number:02}-gate").symlink_to(target)
+            else:
+                path = self.fixture / f"{number:02}-needle"
+                path.write_text("fixture\n")
+                path.chmod(0o755)
+        order = []
+        with os.scandir(self.fixture) as entries:
+            for entry in entries:
+                if entry.is_symlink() == bool(len(order) % 2):
+                    order.append(Path(entry.path))
+                    if len(order) == 5:
+                        break
+        self.assertEqual(len(order), 5, "fixture needs two interleaved metadata lookups")
+        self.paths = order[::2]
         self.env = os.environ.copy()
         for key in tuple(self.env):
             if key.startswith(("FSX_", "UNEARTH_")) or key in ("LD_PRELOAD", "NO_COLOR"):
@@ -157,7 +158,8 @@ class UnearthStreamingContractTests(unittest.TestCase):
             "LC_ALL": "C", "LANG": "C", "TZ": "UTC", "TERM": "xterm-256color",
             "LS_COLORS": "ex=01;32:fi=00:di=01;34:ln=01;36",
             "LD_PRELOAD": str(self.shim),
-            "FSX_TEST_STREAM_DIRECTORY": str(self.fixture),
+            "FSX_TEST_STREAM_GATE2": str(order[1]),
+            "FSX_TEST_STREAM_GATE3": str(order[3]),
         })
 
     @staticmethod
@@ -197,7 +199,7 @@ class UnearthStreamingContractTests(unittest.TestCase):
 
             process = subprocess.Popen(
                 [str(self.binary), "--live", "--threads", "1", *options,
-                 "needle", str(self.fixture)],
+                 "--follow-links", "--regex", "|".join(path.name for path in self.paths), str(self.fixture)],
                 cwd=self.root, env=self.env,
                 stdin=slave if terminal else subprocess.DEVNULL,
                 stdout=slave if terminal else subprocess.PIPE, stderr=subprocess.PIPE,

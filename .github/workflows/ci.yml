@@ -23,6 +23,7 @@ jobs:
           cargo test --locked --all-features
           cargo build --locked --release --features watcher --bins
           python3 tests/artifact_identity.py target/release
+          python3 tests/test_watch_contracts.py -v
           UNEARTH_BIN="$PWD/target/release/unearth" python3 -m unittest discover -v -s tests/output_contract
           UNEARTH_BIN="$PWD/target/release/unearth" FSXD_BIN="$PWD/target/release/fsxd" bash tests/live_watcher.sh
           python3 tests/capture_fsxd.py

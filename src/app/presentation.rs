@@ -1,4 +1,11 @@
-use super::filesystem::{get_dir_stats_native, normalize_dir_key, should_skip_root_size_tree};
+mod totals;
+pub(crate) use totals::*;
+mod cache;
+pub(crate) use cache::*;
+mod style;
+pub(crate) use style::*;
+
+use super::filesystem::{normalize_dir_key, should_skip_root_size_tree};
 use super::model::{
     system_time_to_unix_nanos, ColorSpec, DirStats, DirStatsCache, HighlightSpec, Options,
     RawCacheState, SearchResult, SortField, SortOrder,
@@ -30,12 +37,27 @@ pub(crate) fn style_enabled(opts: &Options, stdout_is_tty: bool) -> bool {
     }
 }
 
+pub(crate) fn path_text(path: &str, encoded: bool, lossless: bool) -> Cow<'_, str> {
+    if encoded && !lossless && path.contains('%') {
+        Cow::Owned(
+            fsx::decode_lossless_path(path)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else if !encoded && lossless {
+        Cow::Owned(fsx::encode_lossless_path(std::path::Path::new(path)))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
 pub(crate) fn escape_terminal_text(text: &str) -> Cow<'_, str> {
     fsx::terminal::escape_terminal_text(text)
 }
 
 pub(crate) fn can_stream_direct(opts: &Options, use_style: bool) -> bool {
     !use_style
+        && !opts.cache_output
         && !opts.classify
         && !opts.force_full
         && !opts.highlight_match
@@ -66,164 +88,6 @@ pub(crate) fn can_stream_rendered(opts: &Options) -> bool {
         && !opts.index_binary
         && opts.recent_limit.is_none()
 }
-pub(crate) fn format_size_iec(bytes: u64) -> String {
-    fsx::format_size_iec(bytes)
-}
-
-pub(crate) fn format_size_compact_3(bytes: u64) -> String {
-    fsx::format_size_compact_3(bytes)
-}
-
-pub(crate) fn should_use_recursive_dirsize(item: &SearchResult, opts: &Options) -> bool {
-    if !item.is_dir || item.is_symlink {
-        return false;
-    }
-    opts.sizes || opts.long_extended || !opts.no_recurse
-}
-
-pub(crate) fn size_bytes_for_result(
-    item: &SearchResult,
-    opts: &Options,
-    cache: &mut DirStatsCache,
-) -> u64 {
-    if should_use_recursive_dirsize(item, opts) {
-        if should_skip_root_size_tree(&item.path) {
-            return 0;
-        }
-        return get_dirsize_bytes(&item.path, item.path_encoded, cache).unwrap_or(0);
-    }
-    item.metadata
-        .as_ref()
-        .map(|m| m.len())
-        .or(item.indexed_size)
-        .unwrap_or(0)
-}
-
-pub(crate) fn result_activity_nanos(item: &SearchResult) -> Option<i64> {
-    item.indexed_activity_nanos.or_else(|| {
-        item.metadata
-            .as_ref()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(system_time_to_unix_nanos)
-    })
-}
-
-pub(crate) fn precompute_dirsize_cache(
-    items: &[SearchResult],
-    opts: &Options,
-    cache: &mut DirStatsCache,
-) {
-    let need_recursive = opts.sizes
-        || opts.long_extended
-        || matches!(opts.sort_field, Some(SortField::Size) if !opts.no_recurse);
-    if !need_recursive {
-        return;
-    }
-    let mut needed_dirs: Vec<(String, bool)> = items
-        .iter()
-        .filter(|item| should_use_recursive_dirsize(item, opts))
-        .map(|item| (normalize_dir_key(&item.path), item.path_encoded))
-        .collect();
-    needed_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-    needed_dirs.dedup_by(|a, b| a.0 == b.0);
-    let mut keys = HashMap::<PathBuf, Vec<String>>::new();
-    for (dir, encoded) in needed_dirs {
-        if should_skip_root_size_tree(&dir)
-            || cache.map.contains_key(&dir)
-            || !opts.long_extended && cache.bytes_map.contains_key(&dir)
-        {
-            continue;
-        }
-        let path = fsx::path::full_path(&result_path(&dir, encoded));
-        keys.entry(path).or_default().push(dir);
-    }
-    if !keys.is_empty() {
-        super::filesystem::initialize_search_workers(opts, None);
-    }
-    let computed = super::aggregate::live_directory_stats(keys.keys().cloned().collect());
-    for (path, (bytes, files)) in computed {
-        for key in keys.remove(&path).unwrap_or_default() {
-            cache.bytes_map.insert(key.clone(), bytes);
-            cache.map.insert(
-                key,
-                DirStats {
-                    bytes,
-                    files,
-                    human: format_size_iec(bytes),
-                },
-            );
-        }
-    }
-}
-
-pub(crate) fn sort_results(
-    mut items: Vec<SearchResult>,
-    opts: &Options,
-    cache: &mut DirStatsCache,
-) -> Vec<SearchResult> {
-    let Some(field) = opts.sort_field else {
-        if let Some(limit) = opts.limit {
-            items.truncate(limit);
-        }
-        return items;
-    };
-    let order = opts.sort_order.unwrap_or(SortOrder::Asc);
-    if field == SortField::Name {
-        let mut keyed = items
-            .into_iter()
-            .map(|item| (item.path.to_lowercase(), item))
-            .collect::<Vec<_>>();
-        let compare = |a: &(String, SearchResult), b: &(String, SearchResult)| {
-            let ordered = match order {
-                SortOrder::Asc => a.0.cmp(&b.0),
-                SortOrder::Desc => b.0.cmp(&a.0),
-            };
-            ordered.then_with(|| a.1.path.cmp(&b.1.path))
-        };
-        if let Some(limit) = opts.limit {
-            if limit < keyed.len() {
-                keyed.select_nth_unstable_by(limit, &compare);
-                keyed.truncate(limit);
-            }
-        }
-        keyed.sort_by(compare);
-        return keyed.into_iter().map(|(_, item)| item).collect();
-    }
-    let mut keyed: Vec<_> = items
-        .into_iter()
-        .map(|item| {
-            let key = match field {
-                SortField::Date => i128::from(result_activity_nanos(&item).unwrap_or(0)),
-                SortField::Size => i128::from(size_bytes_for_result(&item, opts, cache)),
-                SortField::Name => unreachable!("name sorting is handled above"),
-            };
-            (key, item)
-        })
-        .collect();
-    let compare = |a: &(i128, SearchResult), b: &(i128, SearchResult)| {
-        let ord = a.0.cmp(&b.0);
-        let ordered = match order {
-            SortOrder::Asc => ord,
-            SortOrder::Desc => ord.reverse(),
-        };
-        ordered.then_with(|| a.1.path.cmp(&b.1.path))
-    };
-    if let Some(limit) = opts.limit {
-        if limit < keyed.len() {
-            keyed.select_nth_unstable_by(limit, compare);
-            keyed.truncate(limit);
-        }
-    }
-    keyed.sort_by(compare);
-    keyed.into_iter().map(|(_, item)| item).collect()
-}
-
-pub(crate) fn preliminary_path_sort_needed(opts: &Options) -> bool {
-    // Raw-cache publication precedes the final sort, and counts use their own
-    // ordering. Preserve those contracts; explicit result sorts own all others.
-    opts.sort_field.is_none() || opts.cache_output || opts.counts
-}
-
 pub(crate) fn absolute_paths_transform(
     mut items: Vec<SearchResult>,
     opts: &Options,
@@ -242,100 +106,6 @@ pub(crate) fn absolute_paths_transform(
         }
     }
     items
-}
-
-pub(crate) fn init_raw_cache_state() -> Option<RawCacheState> {
-    let cache = fsx::path_cache::RawPathCache::open().ok()?;
-    Some(RawCacheState {
-        cache,
-        seen_dirs: HashSet::new(),
-        seen_files: HashSet::new(),
-    })
-}
-
-pub(crate) fn cache_raw_record_path(
-    path: &str,
-    is_dir: bool,
-    encoded: bool,
-    state: &mut RawCacheState,
-) {
-    if is_dir {
-        let mut p = path.to_string();
-        if !p.ends_with('/') {
-            p.push('/');
-        }
-        if state.seen_dirs.insert(p.clone()) {
-            let _ = state.cache.write_dir(&result_path(&p, encoded));
-        }
-    } else if state.seen_files.insert(path.to_string()) {
-        let _ = state.cache.write_file(&result_path(path, encoded));
-    }
-    let mut parent = path.trim_end_matches('/').to_string();
-    if let Some(idx) = parent.rfind('/') {
-        parent = parent[..idx].to_string();
-        if parent.is_empty() {
-            parent = "/".to_string();
-        } else if !parent.ends_with('/') {
-            parent.push('/');
-        }
-    } else {
-        parent = "./".to_string();
-    }
-    if state.seen_dirs.insert(parent.clone()) {
-        let _ = state.cache.write_dir(&result_path(&parent, encoded));
-    }
-}
-
-pub(crate) fn cache_transform(items: &Vec<SearchResult>, opts: &Options) {
-    if !opts.cache_output {
-        return;
-    }
-    let Some(mut state) = init_raw_cache_state() else {
-        return;
-    };
-    for item in items {
-        cache_raw_record_path(&item.path, item.is_dir, item.path_encoded, &mut state);
-    }
-    let _ = state.cache.finish();
-}
-
-pub(crate) fn get_dirsize_stats(
-    path: &str,
-    encoded: bool,
-    cache: &mut DirStatsCache,
-) -> Option<DirStats> {
-    let key = normalize_dir_key(path);
-    if let Some(v) = cache.map.get(&key) {
-        return Some(v.clone());
-    }
-    let walk_path = result_path(&key, encoded);
-    let (bytes, files) = get_dir_stats_native(&walk_path, true);
-    let stats = DirStats {
-        files,
-        bytes,
-        human: format_size_iec(bytes),
-    };
-    cache.bytes_map.insert(key.clone(), bytes);
-    cache.map.insert(key, stats.clone());
-    Some(stats)
-}
-
-pub(crate) fn get_dirsize_bytes(
-    path: &str,
-    encoded: bool,
-    cache: &mut DirStatsCache,
-) -> Option<u64> {
-    let key = normalize_dir_key(path);
-    if let Some(v) = cache.bytes_map.get(&key) {
-        return Some(*v);
-    }
-    if let Some(v) = cache.map.get(&key) {
-        cache.bytes_map.insert(key.clone(), v.bytes);
-        return Some(v.bytes);
-    }
-    let (bytes, _) = get_dir_stats_native(&result_path(&key, encoded), false);
-    cache.bytes_map.insert(key, bytes);
-    Some(bytes)
 }
 
 pub(crate) fn add_info_transform(
@@ -472,291 +242,6 @@ pub(crate) fn counts_summary_transform(
     out
 }
 
-pub(crate) fn parse_ls_colors() -> ColorSpec {
-    fsx::colors::parse_ls_colors_value(&env::var("LS_COLORS").unwrap_or_default())
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn parse_ls_colors_value(spec: &str) -> ColorSpec {
-    fsx::colors::parse_ls_colors_value(spec)
-}
-
-pub(crate) fn default_color_spec() -> ColorSpec {
-    fsx::colors::default_color_spec()
-}
-
-#[derive(Default)]
-struct RenderFacts {
-    target_is_dir: bool,
-    executable: bool,
-}
-
-impl RenderFacts {
-    fn collect(res: &SearchResult, style: bool, classify: bool, colors: &ColorSpec) -> Self {
-        Self::with_lookup(res, style, classify, colors, |follow| {
-            let path = result_path(&res.path, res.path_encoded);
-            if follow {
-                fs::metadata(path).ok()
-            } else {
-                fs::symlink_metadata(path).ok()
-            }
-        })
-    }
-
-    fn with_lookup(
-        res: &SearchResult,
-        style: bool,
-        classify: bool,
-        colors: &ColorSpec,
-        lookup: impl FnOnce(bool) -> Option<fs::Metadata>,
-    ) -> Self {
-        let has_exec = |metadata: &fs::Metadata| metadata.permissions().mode() & 0o111 != 0;
-        if res.is_dir {
-            return Self {
-                target_is_dir: true,
-                executable: false,
-            };
-        }
-        if res.is_symlink {
-            let link_color = colors.link_color();
-            if !style || link_color != "target" {
-                return Self::default();
-            }
-            let target = lookup(true);
-            return Self {
-                target_is_dir: target
-                    .as_ref()
-                    .or(res.metadata.as_ref())
-                    .is_some_and(fs::Metadata::is_dir),
-                executable: res
-                    .metadata
-                    .as_ref()
-                    .or(target.as_ref())
-                    .is_some_and(has_exec),
-            };
-        }
-        // Indexed results omit mode bits. Read them once, only if a consumer
-        // of this row needs them. Preserve the stored kind and the existing
-        // treatment of special files when an indexed row has no metadata.
-        let executable = if style || classify {
-            match res.metadata.as_ref() {
-                Some(metadata) => has_exec(metadata),
-                None => lookup(false).as_ref().is_some_and(has_exec),
-            }
-        } else {
-            false
-        };
-        Self {
-            target_is_dir: false,
-            executable,
-        }
-    }
-}
-
-#[cfg(all(test, feature = "index"))]
-pub(crate) fn color_code_for_path<'a>(
-    res: &SearchResult,
-    colors: &'a ColorSpec,
-) -> Option<&'a str> {
-    color_with_facts(res, colors, &RenderFacts::collect(res, true, false, colors))
-}
-
-fn color_with_facts<'a>(
-    res: &SearchResult,
-    colors: &'a ColorSpec,
-    facts: &RenderFacts,
-) -> Option<&'a str> {
-    fsx::colors::color_code_for_path(
-        &res.path,
-        res.is_dir,
-        res.is_symlink,
-        facts.target_is_dir,
-        facts.executable,
-        colors,
-    )
-}
-
-#[cfg(all(test, feature = "index"))]
-pub(crate) fn decorator_for_res(res: &SearchResult) -> Option<char> {
-    decorator_with_facts(
-        res,
-        &RenderFacts::collect(res, false, true, &default_color_spec()),
-    )
-}
-
-fn decorator_with_facts(res: &SearchResult, facts: &RenderFacts) -> Option<char> {
-    if res.is_symlink {
-        return Some('@');
-    }
-    if res.is_dir {
-        return if res.path.ends_with('/') {
-            None
-        } else {
-            Some('/')
-        };
-    }
-    if let Some(m) = &res.metadata {
-        let ft = m.file_type();
-        if ft.is_fifo() {
-            return Some('|');
-        }
-        if ft.is_socket() {
-            return Some('=');
-        }
-    }
-    facts.executable.then_some('*')
-}
-
-#[cfg(test)]
-mod render_fact_tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn indexed_decoration_and_color_share_one_lookup_and_follow_only_target_links() {
-        let fixture = tempfile::tempdir().unwrap();
-        let script = fixture.path().join("script");
-        fs::write(&script, b"").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut row = SearchResult {
-            path: "script".into(),
-            path_encoded: false,
-            is_dir: false,
-            is_symlink: false,
-            metadata: None,
-            indexed_activity_nanos: None,
-            indexed_size: None,
-        };
-        let colors = parse_ls_colors_value("ex=32:fi=34:ln=36");
-        let mut calls = 0;
-        let facts = RenderFacts::with_lookup(&row, true, true, &colors, |follow| {
-            assert!(!follow);
-            calls += 1;
-            Some(fs::symlink_metadata(&script).unwrap())
-        });
-        assert_eq!(decorator_with_facts(&row, &facts), Some('*'));
-        assert_eq!(color_with_facts(&row, &colors, &facts), Some("32"));
-        assert_eq!(calls, 1);
-        RenderFacts::with_lookup(&row, false, false, &colors, |_| {
-            panic!("plain output must not ask for metadata")
-        });
-
-        row.is_symlink = true;
-        let facts = RenderFacts::with_lookup(&row, true, true, &colors, |_| {
-            panic!("fixed link color must not follow the link")
-        });
-        assert_eq!(decorator_with_facts(&row, &facts), Some('@'));
-        assert_eq!(color_with_facts(&row, &colors, &facts), Some("36"));
-        let target_colors = parse_ls_colors_value("ln=target:di=35:fi=34");
-        let facts = RenderFacts::with_lookup(&row, true, true, &target_colors, |follow| {
-            assert!(follow);
-            Some(fs::metadata(fixture.path()).unwrap())
-        });
-        assert_eq!(decorator_with_facts(&row, &facts), Some('@'));
-        assert_eq!(color_with_facts(&row, &target_colors, &facts), Some("35"));
-        let dangling = RenderFacts::with_lookup(&row, true, true, &target_colors, |_| None);
-        assert_eq!(
-            color_with_facts(&row, &target_colors, &dangling),
-            Some("34")
-        );
-    }
-}
-
-pub(crate) const MATCH_HIGHLIGHT_CODE: &str = "1;91";
-
-pub(crate) fn compile_highlight_spec(
-    patterns: &[(String, bool)],
-    case_sensitive: bool,
-) -> Result<HighlightSpec, String> {
-    let mut prefix_rules = Vec::new();
-    let mut leaf_rules = Vec::new();
-    for (raw, full_path_match) in patterns {
-        let re = RegexBuilder::new(raw)
-            .case_insensitive(!case_sensitive)
-            .build()
-            .map_err(|e| format!("Invalid regex: {}", e))?;
-        if *full_path_match {
-            prefix_rules.push(re.clone());
-        }
-        leaf_rules.push(re);
-    }
-    Ok(HighlightSpec {
-        prefix_rules,
-        leaf_rules,
-    })
-}
-
-pub(crate) fn merge_match_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    if ranges.is_empty() {
-        return ranges;
-    }
-    ranges.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut merged = Vec::with_capacity(ranges.len());
-    let mut current = ranges[0];
-    for (start, end) in ranges.into_iter().skip(1) {
-        if start <= current.1 {
-            current.1 = current.1.max(end);
-        } else {
-            merged.push(current);
-            current = (start, end);
-        }
-    }
-    merged.push(current);
-    merged
-}
-
-pub(crate) fn colorize_segment_with_highlights(
-    text: &str,
-    base_code: Option<&str>,
-    rules: &[Regex],
-) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let mut ranges = Vec::new();
-    for re in rules {
-        for m in re.find_iter(text) {
-            ranges.push((m.start(), m.end()));
-        }
-    }
-    let ranges = merge_match_ranges(ranges);
-    if ranges.is_empty() {
-        return match base_code {
-            Some(code) => format!("\x1b[{}m{}\x1b[0m", code, text),
-            None => text.to_string(),
-        };
-    }
-    let mut out = String::with_capacity(text.len() + ranges.len() * 16);
-    if let Some(code) = base_code {
-        out.push_str("\x1b[");
-        out.push_str(code);
-        out.push('m');
-    }
-    let mut cursor = 0;
-    for (start, end) in ranges {
-        if start > cursor {
-            out.push_str(&text[cursor..start]);
-        }
-        out.push_str("\x1b[");
-        out.push_str(MATCH_HIGHLIGHT_CODE);
-        out.push('m');
-        out.push_str(&text[start..end]);
-        out.push_str("\x1b[0m");
-        if let Some(code) = base_code {
-            out.push_str("\x1b[");
-            out.push_str(code);
-            out.push('m');
-        }
-        cursor = end;
-    }
-    if cursor < text.len() {
-        out.push_str(&text[cursor..]);
-    }
-    out.push_str("\x1b[0m");
-    out
-}
-
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn encode_file_uri_path(path: &str) -> String {
@@ -800,7 +285,8 @@ pub(crate) fn render_styled_path(res: &SearchResult, context: &mut RenderContext
         context.add_decorator,
         context.colors,
     );
-    let mut display_path = escape_terminal_text(&res.path);
+    let natural = path_text(&res.path, res.path_encoded, context.opts.lossless_paths);
+    let mut display_path = escape_terminal_text(&natural);
     if context.add_decorator {
         if let Some(d) = decorator_with_facts(res, &facts) {
             if !display_path.ends_with(d) {
@@ -901,12 +387,14 @@ pub(crate) fn final_transform(
     colors: &ColorSpec,
     cache: &mut DirStatsCache,
     highlight: Option<&HighlightSpec>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     final_transform_with_dirsizes(
         items,
         opts,
-        use_style,
-        stdout_is_tty,
+        crate::app::presentation::OutputMode {
+            use_style,
+            stdout_is_tty,
+        },
         colors,
         cache,
         highlight,
@@ -914,18 +402,26 @@ pub(crate) fn final_transform(
     )
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OutputMode {
+    pub(crate) use_style: bool,
+    pub(crate) stdout_is_tty: bool,
+}
+
 pub(crate) fn final_transform_with_dirsizes(
     items: Vec<SearchResult>,
     opts: &Options,
-    use_style: bool,
-    stdout_is_tty: bool,
+    OutputMode {
+        use_style,
+        stdout_is_tty,
+    }: OutputMode,
     colors: &ColorSpec,
     cache: &mut DirStatsCache,
     highlight: Option<&HighlightSpec>,
     populate: impl FnOnce(&[SearchResult], &mut DirStatsCache),
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let items = absolute_paths_transform(items, opts);
-    cache_transform(&items, opts);
+    cache_transform(&items, opts)?;
     let mut render_cache = RenderCache::default();
     let add_decorators = stdout_is_tty || opts.classify;
     if opts.counts {
@@ -941,7 +437,7 @@ pub(crate) fn final_transform_with_dirsizes(
         if opts.reverse {
             lines.reverse();
         }
-        return lines;
+        return Ok(lines);
     }
     let mut items = if opts.sort_field == Some(SortField::Size) {
         populate(&items, cache);
@@ -965,7 +461,7 @@ pub(crate) fn final_transform_with_dirsizes(
         cache: &mut render_cache,
     };
     if opts.sizes {
-        return sizes_transform(items, cache, &mut context);
+        return Ok(sizes_transform(items, cache, &mut context));
     }
     let mut out = Vec::new();
     if opts.long_format {
@@ -977,5 +473,5 @@ pub(crate) fn final_transform_with_dirsizes(
             out.push(render_styled_path(&res, &mut context));
         }
     }
-    out
+    Ok(out)
 }

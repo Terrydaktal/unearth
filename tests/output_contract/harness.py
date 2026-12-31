@@ -11,7 +11,11 @@ from pathlib import Path
 
 def _binary():
     default = Path(__file__).resolve().parents[2] / "target" / "release" / "unearth"
-    chosen = Path(os.environ.get("UNEARTH_BIN", default)).resolve()
+    local = os.environ.get("UNEARTH_BIN")
+    shared = os.environ.get("FSX_UNEARTH_BIN")
+    if local and shared and Path(local).resolve() != Path(shared).resolve():
+        raise ValueError("conflicting unearth test binaries: UNEARTH_BIN and FSX_UNEARTH_BIN")
+    chosen = Path(local or shared or default).resolve()
     if not chosen.is_file() or not os.access(chosen, os.X_OK):
         raise FileNotFoundError(f"build release unearth or set UNEARTH_BIN: {chosen}")
     return chosen

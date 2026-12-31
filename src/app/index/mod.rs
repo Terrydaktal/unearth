@@ -13,14 +13,18 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(feature = "watcher")]
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "watcher")]
 use rayon::prelude::*;
 
+mod deadline;
+pub(crate) use deadline::with_query_deadline;
 mod protocol;
+mod query_lock;
+pub(crate) use query_lock::acquire_refresh_lock;
 mod query;
 mod refresh;
 mod snapshot;
